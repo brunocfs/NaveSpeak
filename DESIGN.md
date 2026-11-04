@@ -97,6 +97,8 @@ Badge: `rounded-full px-2 py-0.5 text-[11px] font-semibold` +
 
 Erro: `<p className="text-xs text-red-500 dark:text-red-400">{error}</p>`.
 
+Aviso (não bloqueante): `<p className="text-xs text-amber-600 dark:text-amber-400">{aviso}</p>`.
+
 Toggle: usar `components/Toggle.jsx`, não criar outro switch.
 Avatar: usar `components/Avatar.jsx`. Nome estilizado: `StyledUsername.jsx`.
 

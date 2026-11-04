@@ -261,6 +261,11 @@ let soundboardVolume = 1;
 export function setSoundboardVolume(volumePercent) {
   soundboardVolume = Math.min(100, Math.max(0, volumePercent)) / 100;
 }
+// 0..1 - pra quem toca via <audio> (som de entrada TURBO) e precisa respeitar
+// a mesma preferência sem passar pelo GainNode de playSoundboardSound.
+export function getSoundboardVolume() {
+  return soundboardVolume;
+}
 
 // Buffers de soundboard já decodificados, por URL (não por nome fixo como
 // SOUNDS acima - o soundboard toca qualquer arquivo que o servidor mandar,

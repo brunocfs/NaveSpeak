@@ -204,6 +204,12 @@ export default function PreferencesModal() {
     if (!open) stopPreview();
   }, [open]);
 
+  // O painel de efeitos sonoros (SoundboardPanel) grava soundboardVolume na
+  // hora; reflete no rascunho pra o Salvar não sobrescrever com valor antigo.
+  useEffect(() => {
+    setDraft((prev) => (prev ? { ...prev, soundboardVolume } : prev));
+  }, [soundboardVolume]);
+
   // Dispositivos de mídia (aba "Dispositivos") - lista separada do `draft`
   // porque não é uma preferência em si, só o catálogo pra popular os
   // <select> de microfone/webcam. `labelsUnlocked` reflete se o navegador já
@@ -637,7 +643,7 @@ export default function PreferencesModal() {
                                   soundboardVolume: Number(e.target.value),
                                 }))
                               }
-                              className="mt-1.5 w-full accent-blue-600"
+                              className="mt-1.5 w-full accent-purple-600 dark:accent-purple-500"
                             />
                             <span className="block text-xs text-slate-400 dark:text-slate-500">
                               {t("preferences.soundboardVolume.hint")}

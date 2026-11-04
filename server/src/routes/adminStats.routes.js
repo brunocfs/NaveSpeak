@@ -6,7 +6,10 @@ import { pool } from '../config/db.js';
 import { listOnlineUserIds } from '../sockets/onlineStore.js';
 import { listUsersInVoice } from '../sockets/voicePresence.js';
 import { getWorkers } from '../mediasoup/workers.js';
-import { countMediaRooms } from '../mediasoup/rooms.js';
+import { countMediaRooms, listTransports } from '../mediasoup/rooms.js';
+import { createBandwidthSampler } from '../mediasoup/bandwidth.js';
+
+const getBandwidth = createBandwidthSampler(listTransports);
 
 // Visão geral do painel admin: só contagens agregadas de uso + recursos do
 // processo - nada por usuário.
@@ -15,7 +18,7 @@ router.use(requireAuth, requireAdmin);
 
 router.get('/', async (req, res, next) => {
   try {
-    const [{ rows }, onlineIds, inVoice, workers] = await Promise.all([
+    const [{ rows }, onlineIds, inVoice, workers, bandwidth] = await Promise.all([
       pool.query(`
         SELECT
           (SELECT COUNT(*) FROM users WHERE is_system = FALSE) AS "totalUsers",
@@ -27,6 +30,7 @@ router.get('/', async (req, res, next) => {
       listOnlineUserIds(),
       listUsersInVoice(),
       Promise.all(getWorkers().map((w) => w.getResourceUsage().then((u) => ({ pid: w.pid, ...u })))),
+      getBandwidth().catch(() => null), // diagnóstico: não derruba a visão geral
     ]);
 
     const voiceTypes = [...inVoice.values()];
@@ -50,6 +54,8 @@ router.get('/', async (req, res, next) => {
         cpuCount: os.cpus().length,
         loadAvg: os.loadavg(),
         // ru_maxrss em KB, ru_utime/ru_stime em ms (tempo de CPU acumulado).
+        // bits/s agregados de todos os transports (sem detalhe por sala/usuário).
+        bandwidth,
         mediasoupWorkers: workers.map((w) => ({
           pid: w.pid,
           maxRssBytes: w.ru_maxrss * 1024,

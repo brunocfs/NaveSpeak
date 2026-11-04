@@ -11,6 +11,7 @@ import { turboErrorText } from "../utils/turboErrors.js";
 import { useOpenTurbo } from "../hooks/useOpenTurbo.js";
 import { fileToDataUrl } from "../utils/fileToDataUrl.js";
 import { useMediaSession } from "../context/MediaSessionContext.jsx";
+import { usePreferences } from "../context/PreferencesContext.jsx";
 
 // Popover de soundboard - aberto pelo botão novo em VoicePanel.jsx, só
 // visível dentro de um canal de voz de SERVIDOR (voiceRoomId, ver
@@ -24,6 +25,7 @@ export default function SoundboardPanel({ roomId, onClose, anchorEl }) {
   const { t } = useTranslation();
   const openTurbo = useOpenTurbo();
   const { user, refetchTurbo } = useAuth();
+  const { soundboardVolume, setSoundboardVolume } = usePreferences();
   const personal = useBenefit("personalSounds");
   const joinBenefit = useBenefit("joinSound");
   const [meta, setMeta] = useState({ canUsePersonal: false, personalPerUser: 0 });
@@ -166,6 +168,23 @@ export default function SoundboardPanel({ roomId, onClose, anchorEl }) {
             Fechar
           </button>
         </div>
+
+        {/* Mesma preferência do slider em Preferências > Geral (soundboardVolume). */}
+        <label className="mb-3 flex items-center gap-2 text-slate-500 dark:text-slate-400">
+          <Volume2 className="size-4 shrink-0" aria-hidden="true" />
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="5"
+            value={soundboardVolume}
+            onChange={(e) => setSoundboardVolume(Number(e.target.value))}
+            aria-label={t("preferences.soundboardVolume.label")}
+            title={t("preferences.soundboardVolume.label")}
+            className="min-w-0 flex-1 accent-purple-600 dark:accent-purple-500"
+          />
+          <span className="w-9 shrink-0 text-right text-xs tabular-nums">{soundboardVolume}%</span>
+        </label>
 
         {loading && <p className="text-sm text-slate-400">Carregando...</p>}
         {loadError && (

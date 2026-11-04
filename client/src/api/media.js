@@ -42,22 +42,18 @@ export const SCREEN_RESOLUTIONS = [
 export const SCREEN_FRAMERATES = [15, 30, 60];
 export const DEFAULT_SCREEN_QUALITY = { resolution: '1080p', frameRate: 30 };
 
-const SCREEN_BITRATE_SUGGESTIONS_KBPS = {
-  '720p:15': 1000, '720p:30': 1500, '720p:60': 2500,
-  '1080p:15': 1500, '1080p:30': 2500, '1080p:60': 4000,
-  '1440p:15': 2500, '1440p:30': 4000, '1440p:60': 6000,
-};
-
-// Bitrate sugerido (kbps) pra combinação resolução+fps - ponto de partida
-// razoável quando o usuário não mexe nas configurações avançadas.
-export function suggestScreenBitrateKbps(resolution, frameRate) {
-  return SCREEN_BITRATE_SUGGESTIONS_KBPS[`${resolution}:${frameRate}`] ?? 3000;
-}
-
-// Teto de tela do usuário (turbo.limits do GET /users/me, já resolvido pelo
-// servidor - o client não recalcula modo A/B). Sem limits (ainda carregando):
-// 1080p/30/4000, o mesmo teto do plano grátis mais restrito.
-const FALLBACK_SCREEN_LIMITS = { screenMaxResolution: '1080p', screenMaxFps: 30, screenMaxBitrateKbps: 4000 };
+export {
+  SCREEN_CONTENT_TYPES,
+  DEFAULT_SCREEN_CONTENT_TYPE,
+  FALLBACK_SCREEN_LIMITS,
+  suggestScreenBitrateKbps,
+} from '../utils/screenBitrate.js';
+import {
+  SCREEN_CONTENT_TYPES,
+  DEFAULT_SCREEN_CONTENT_TYPE,
+  FALLBACK_SCREEN_LIMITS,
+  suggestScreenBitrateKbps,
+} from '../utils/screenBitrate.js';
 const resolutionHeight = (value) => SCREEN_RESOLUTIONS.find((r) => r.value === value)?.height ?? 0;
 
 // Marca cada resolução/fps como permitido ou não (picker mostra cadeado nos bloqueados).
@@ -72,15 +68,28 @@ export function allowedScreenPresets(limits) {
 }
 
 // Qualidade acima do permitido (preferência antiga, perda do TURBO) cai para
-// 1080p/30; bitrate sempre limitado ao teto.
+// 1080p/30; bitrate sempre limitado ao teto. Com bitrate AUTOMÁTICO (sem
+// bitrateKbps) cujo sugerido passa do teto, baixa a resolução até caber,
+// mantendo o fps (fluidez > pixels) - no 720p, se ainda passar, só limita.
 export function clampScreenQuality(quality, limits) {
   const l = { ...FALLBACK_SCREEN_LIMITS, ...limits };
   const q = { ...DEFAULT_SCREEN_QUALITY, ...quality };
-  const resolution =
-    resolutionHeight(q.resolution) <= resolutionHeight(l.screenMaxResolution) ? q.resolution : DEFAULT_SCREEN_QUALITY.resolution;
+  const contentType = SCREEN_CONTENT_TYPES.includes(q.contentType) ? q.contentType : DEFAULT_SCREEN_CONTENT_TYPE;
+  let resolution =
+    SCREEN_RESOLUTIONS.some((r) => r.value === q.resolution) &&
+    resolutionHeight(q.resolution) <= resolutionHeight(l.screenMaxResolution)
+      ? q.resolution
+      : DEFAULT_SCREEN_QUALITY.resolution;
   const frameRate = q.frameRate <= l.screenMaxFps ? q.frameRate : DEFAULT_SCREEN_QUALITY.frameRate;
-  const bitrateKbps = Math.min(q.bitrateKbps ?? suggestScreenBitrateKbps(resolution, frameRate), l.screenMaxBitrateKbps);
-  return { resolution, frameRate, bitrateKbps };
+  if (q.bitrateKbps == null) {
+    const lower = [...SCREEN_RESOLUTIONS].reverse().filter((r) => r.height <= resolutionHeight(resolution));
+    resolution =
+      lower.find((r) => suggestScreenBitrateKbps(r.value, frameRate, contentType) <= l.screenMaxBitrateKbps)?.value ??
+      lower[lower.length - 1]?.value ??
+      resolution;
+  }
+  const bitrateKbps = Math.min(q.bitrateKbps ?? suggestScreenBitrateKbps(resolution, frameRate, contentType), l.screenMaxBitrateKbps);
+  return { resolution, frameRate, bitrateKbps, contentType, auto: Boolean(q.auto) };
 }
 
 export async function listScreenSources() {

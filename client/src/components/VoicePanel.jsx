@@ -115,6 +115,7 @@ export default function VoicePanel() {
     sharingScreen,
     localScreenStream,
     screenAudioEnabled,
+    screenAutoRung,
     screenViewers,
     soundboardSpeakers,
     setWatchingScreen,
@@ -465,6 +466,8 @@ export default function VoicePanel() {
         // nunca inclui o próprio compartilhador (ver setWatchingScreen: só
         // tiles REMOTOS reportam assistir, ver efeito abaixo).
         viewers: viewersWithNames(screenViewers[user?.id] ?? []),
+        // Altura atual do modo automático (null no manual) - badge "Auto · 720p".
+        autoRung: screenAutoRung,
       });
     }
     for (const s of remoteStreams) {
@@ -510,6 +513,7 @@ export default function VoicePanel() {
     user,
     screenViewers,
     screenAudioEnabled,
+    screenAutoRung,
     getScreenAudioVolume,
     setScreenAudioVolume,
     autoplayScreenShare,

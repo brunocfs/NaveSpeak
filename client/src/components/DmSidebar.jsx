@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   BadgeCheck,
   Bug,
@@ -47,6 +48,7 @@ export default function DmSidebar({
   // VoiceControlBar no rodapé (mic/deafen/status/preferências) precisa
   // continuar visível aqui, mesmo raciocínio de FriendsPanelOld.jsx que este
   // painel substitui.
+  const { t } = useTranslation();
   const media = useMediaSession();
   const [conversations, setConversations] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -372,11 +374,7 @@ export default function DmSidebar({
       {screenPickerSources && (
         <ScreenSourcePicker
           sources={screenPickerSources}
-          title={
-            screenPickerMode === "switch"
-              ? "Trocar para qual fonte?"
-              : "Escolha o que compartilhar"
-          }
+          title={screenPickerMode === "switch" ? t("screenPicker.titleSwitch") : t("screenPicker.title")}
           defaultWithAudio={
             screenPickerMode === "switch" ? media.screenAudioEnabled : false
           }

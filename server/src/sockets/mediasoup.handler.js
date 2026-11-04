@@ -25,11 +25,21 @@ import { metrics } from '../observability/metrics.js';
 import { logError } from '../observability/errors.js';
 import { permissionName } from '../middleware/permissions.js';
 import { getTurboState, getVoiceCosmetics } from '../db/users.repo.js';
-import { exceedsScreenBitrate } from '../utils/turbo.js';
+import { exceedsScreenBitrate, TURBO_LIMITS } from '../utils/turbo.js';
+import { sanitizeVideoLayers } from '../utils/screenLayers.js';
+import { env } from '../config/env.js';
+
+const screenLayerFlags = { vp8: env.SCREEN_TEMPORAL_LAYERS_VP8, h264: env.SCREEN_TEMPORAL_LAYERS_H264 };
+// Banda inicial do transporte recv: 1,25x o teto de tela HD (ver fase6-layers 3.4),
+// só com camadas ligadas; com flags em 1 vale o valor padrão de webRtcTransportOptions.
+const RECV_INITIAL_BITRATE = screenLayerFlags.vp8 > 1 || screenLayerFlags.h264 > 1
+  ? Math.round(1.25 * TURBO_LIMITS.screenHd.screenMaxBitrateKbps * 1000)
+  : webRtcTransportOptions.initialAvailableOutgoingBitrate;
 
 const SOUNDBOARD_RATE_LIMIT_WINDOW_MS = 10_000;
 const SOUNDBOARD_RATE_LIMIT_MAX_PLAYS = 10;
 const MAX_TRANSPORTS_PER_PEER = 2;
+const REPRODUCE_GRACE_MS = 8_000;
 const MAX_INCOMING_BITRATE = 10_000_000;
 
 // Mesmo esquema de chat.handler.js#isRateLimited (INCR + PEXPIRE no Redis,
@@ -430,6 +440,7 @@ export function registerMediasoupHandlers(io, socket) {
       const lock = getLock(id, user.id);
       return ack({
         rtpCapabilities: room.router.rtpCapabilities,
+        screenLayers: { ...screenLayerFlags },
         producers: listOtherProducers(id, socket.id),
         audioLocked: lock.audioLocked,
         mediaLocked: lock.mediaLocked,
@@ -454,7 +465,9 @@ export function registerMediasoupHandlers(io, socket) {
     }
 
     try {
-      const transport = await room.router.createWebRtcTransport(webRtcTransportOptions);
+      const transport = await room.router.createWebRtcTransport(
+        direction === 'recv' ? { ...webRtcTransportOptions, initialAvailableOutgoingBitrate: RECV_INITIAL_BITRATE } : webRtcTransportOptions
+      );
       peer.transports.set(transport.id, transport);
       // Transport fechado (DTLS falhou) libera a vaga do limite acima.
       transport.observer.once('close', () => peer.transports.delete(transport.id));
@@ -563,13 +576,28 @@ export function registerMediasoupHandlers(io, socket) {
       }
     }
 
+    let temporalLayers = 1;
+    if (kind === 'video') {
+      const res = sanitizeVideoLayers(rtpParameters, { isScreen: appData?.source === 'screen', flags: screenLayerFlags });
+      if (res.error) return ack({ error: res.error });
+      temporalLayers = res.temporalLayers;
+    }
+
     try {
       const producer = await transport.produce({
         kind,
         rtpParameters,
-        appData: { ...appData, userId: user.id, username: user.username },
+        // temporalLayers vem do sanitizeVideoLayers (nunca do client): spread antes pra não ser sobrescrito.
+        appData: { ...appData, temporalLayers, userId: user.id, username: user.username },
+        // Tela: agrupa PLIs/FIRs de viewers ruins numa janela de 1s, evitando
+        // enxurrada de keyframes (caros em 1080p60+). Câmera/áudio ficam no default.
+        ...(kind === 'video' && appData?.source === 'screen' ? { keyFrameRequestDelay: 1000 } : {}),
       });
       peer.producers.set(producer.id, producer);
+      if (kind === 'video' && appData?.source === 'screen') {
+        clearTimeout(peer.reproduceTimer);
+        peer.reproduceTimer = null;
+      }
 
       // Áudio nasce pausado em dois casos: (1) travado por moderador
       // (voice:moderateMute mode:'lock') - o próprio usuário não consegue
@@ -611,10 +639,10 @@ export function registerMediasoupHandlers(io, socket) {
       }
 
       logger.debug(
-        { event: 'webrtc_producer_created', channel_id: channelId, session_id: peer.sessionId, media_kind: kind, media_source: mediaSourceLabel(appData?.source), paused: producer.paused },
+        { event: 'webrtc_producer_created', channel_id: channelId, session_id: peer.sessionId, media_kind: kind, media_source: mediaSourceLabel(appData?.source), paused: producer.paused, producer_type: producer.type, temporal_layers: temporalLayers },
         'WebRTC producer created'
       );
-      return ack({ id: producer.id });
+      return ack({ id: producer.id, temporalLayers });
     } catch (err) {
       logWebrtcFailure('produce', err, { channel_id: channelId, session_id: peer.sessionId, media_kind: kind });
       return ack({ error: 'Não foi possível transmitir mídia.' });
@@ -641,6 +669,19 @@ export function registerMediasoupHandlers(io, socket) {
         peer.consumers.delete(consumer.id);
         socket.emit('media:producerClosed', { producerId });
       });
+
+      // Só consumer SVC emite layerschange (camera é sempre SIMPLE, então só tela dispara).
+      if (consumer.kind === 'video') {
+        consumer.on('layerschange', (layers) => {
+          const temporalLayer = layers?.temporalLayer ?? null;
+          metrics.screenConsumerLayerChanges.inc({ temporal: temporalLayer === null ? 'none' : String(temporalLayer) });
+          logger.debug(
+            { event: 'webrtc_consumer_layers', channel_id: channelId, session_id: peer.sessionId, temporal_layer: temporalLayer },
+            'WebRTC consumer layers changed'
+          );
+          socket.emit('media:consumerLayers', { producerId, temporalLayer });
+        });
+      }
 
       logger.debug(
         { event: 'webrtc_consumer_created', channel_id: channelId, session_id: peer.sessionId, media_kind: consumer.kind },
@@ -673,6 +714,24 @@ export function registerMediasoupHandlers(io, socket) {
     }
   });
 
+  // Preferência manual de camada temporal (teste/depuração; sem UI). Em consumer
+  // SIMPLE não tem efeito.
+  socket.on('media:setConsumerPreferredLayers', async ({ channelId, consumerId, temporalLayer } = {}, callback) => {
+    const ack = wrapAck(callback);
+    const peer = getPeer(channelId, socket.id);
+    const consumer = peer?.consumers.get(consumerId);
+    if (!consumer) return ack({ error: 'Consumidor não encontrado.' });
+    if (temporalLayer !== 0 && temporalLayer !== 1) return ack({ error: 'Dados inválidos.' });
+
+    try {
+      await consumer.setPreferredLayers({ spatialLayer: 0, temporalLayer });
+      return ack({ ok: true });
+    } catch (err) {
+      logWebrtcFailure('set_preferred_layers', err, { channel_id: channelId, session_id: peer.sessionId });
+      return ack({ error: 'Não foi possível ajustar a camada.' });
+    }
+  });
+
   // Mute/unmute: pausa o producer em vez de fechá-lo, é mais barato e mais
   // rápido de reverter do que recriar tudo a cada toggle de microfone.
   socket.on('media:setProducerPaused', async ({ channelId, producerId, paused } = {}, callback) => {
@@ -699,7 +758,7 @@ export function registerMediasoupHandlers(io, socket) {
     return ack({ ok: true });
   });
 
-  socket.on('media:closeProducer', async ({ channelId, producerId } = {}, callback) => {
+  socket.on('media:closeProducer', async ({ channelId, producerId, reproduce } = {}, callback) => {
     const ack = wrapAck(callback);
     const peer = getPeer(channelId, socket.id);
     const producer = peer?.producers.get(producerId);
@@ -709,6 +768,25 @@ export function registerMediasoupHandlers(io, socket) {
     producer.close();
     peer.producers.delete(producerId);
     io.to(voiceRoomOf(channelId)).emit('media:producerClosed', { producerId });
+
+    // Re-produce de tela (troca de layers): mantém sharingScreen/viewers; o
+    // produce seguinte repõe o producer. Se ele nunca vier, o timer limpa.
+    // Só vale se o producer antigo tinha camadas temporais (valor do servidor).
+    if (reproduce === true && mediaField === 'sharingScreen' && producer.appData?.temporalLayers > 1) {
+      clearTimeout(peer.reproduceTimer);
+      peer.reproduceTimer = setTimeout(async () => {
+        peer.reproduceTimer = null;
+        if (getPeer(channelId, socket.id) !== peer) return;
+        const stillSharing = [...peer.producers.values()].some(
+          (p) => p.kind === 'video' && p.appData?.source === 'screen'
+        );
+        if (stillSharing) return;
+        await setVoiceMediaState(channelId, user.id, { sharingScreen: false });
+        await broadcastVoicePresence(io, channelId, socket.data.voiceServerId);
+        clearScreenViewersOfTarget(io, channelId, user.id);
+      }, REPRODUCE_GRACE_MS);
+      return ack({ ok: true });
+    }
 
     if (mediaField) {
       await setVoiceMediaState(channelId, user.id, { [mediaField]: false });

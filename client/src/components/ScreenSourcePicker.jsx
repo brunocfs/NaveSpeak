@@ -1,12 +1,16 @@
 import { useState } from "react";
+import { Toggle } from "./Toggle.jsx";
 import { AppWindow, Lock, Monitor } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   allowedScreenPresets,
   clampScreenQuality,
-  suggestScreenBitrateKbps,
+  DEFAULT_SCREEN_CONTENT_TYPE,
+  SCREEN_CONTENT_TYPES,
 } from "../api/media.js";
+import { autoScreenFps } from "../utils/screenAutoQuality.js";
 import { useTurboLimits } from "../context/AuthContext.jsx";
+import { useMediaSession } from "../context/MediaSessionContext.jsx";
 import { useOpenTurbo } from "../hooks/useOpenTurbo.js";
 import NavespeakLogoV1 from "./NavespeakLogoV1.jsx";
 
@@ -29,14 +33,34 @@ import NavespeakLogoV1 from "./NavespeakLogoV1.jsx";
 // "Compartilhar áudio" no seletor NATIVO dele - ver requestScreenStream em
 // api/media.js).
 //
-// Qualidade: resolução + fps sempre visíveis; bitrate fica atrás de
-// "Configurações avançadas" (a maioria não precisa mexer - ver
-// suggestScreenBitrateKbps pro valor automático usado quando não abrir isso).
+// Qualidade: por padrão AUTOMÁTICA (ver utils/screenAutoQuality.js) - só o tipo
+// de conteúdo é escolhido. Com o toggle desligado aparecem resolução, fps e
+// bitrate manual. Na TROCA de fonte (já compartilhando) o modo e o tipo de
+// conteúdo são os da sessão: toggle e tipo ficam ocultos.
+const CONTENT_TYPE_KEY = "navespeak.screenContentType";
+const AUTO_KEY = "navespeak.screenAuto";
+function loadAuto() {
+  try {
+    return window.localStorage.getItem(AUTO_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function loadContentType() {
+  try {
+    const v = window.localStorage.getItem(CONTENT_TYPE_KEY);
+    return SCREEN_CONTENT_TYPES.includes(v) ? v : DEFAULT_SCREEN_CONTENT_TYPE;
+  } catch {
+    return DEFAULT_SCREEN_CONTENT_TYPE;
+  }
+}
+
 export default function ScreenSourcePicker({
   sources,
   onSelect,
   onCancel,
-  title = "Escolha o que compartilhar",
+  title,
   defaultWithAudio = false,
 }) {
   const [selected, setSelected] = useState(null);
@@ -48,10 +72,15 @@ export default function ScreenSourcePicker({
   // Teto vindo do servidor (nada de recalcular modo A/B aqui). Opções acima
   // dele ficam com cadeado e levam ao TurboPanel; o padrão já nasce dentro do teto.
   const presets = allowedScreenPresets(limits);
-  const initial = clampScreenQuality({}, limits);
+  // bitrateKbps definido: só aplica o teto de resolução/fps, sem o downscale do
+  // bitrate automático (o manual abre no padrão 1080p30).
+  const initial = clampScreenQuality({ bitrateKbps: 0 }, limits);
   const [resolution, setResolution] = useState(initial.resolution);
   const [frameRate, setFrameRate] = useState(initial.frameRate);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [contentType, setContentType] = useState(loadContentType);
+  const [auto, setAuto] = useState(loadAuto);
+  const { sharingScreen: switching, screenAutoRung, getScreenContentType } = useMediaSession();
+  const autoMode = switching ? screenAutoRung != null : auto;
   const [customBitrate, setCustomBitrate] = useState("");
 
   const loading = sources === "loading";
@@ -65,17 +94,38 @@ export default function ScreenSourcePicker({
   ];
   const activeTab = tabs.find((t) => t.value === tab);
   const canConfirm = !loading && (!hasSources || Boolean(selected));
-  const suggestedBitrate = Math.min(suggestScreenBitrateKbps(resolution, frameRate), presets.maxBitrateKbps);
+  // Mesma conta do shareScreen: bitrate automático acima do teto do plano
+  // baixa a resolução (mantendo o fps) - o aviso mostra isso antes de confirmar.
+  // Na troca o tipo é o da sessão (mesmo que switchScreenSource usa), não o salvo.
+  const effective = clampScreenQuality(
+    { resolution, frameRate, contentType: switching ? getScreenContentType() : contentType },
+    limits
+  );
+  const suggestedBitrate = effective.bitrateKbps;
+  const downscaled = !customBitrate && effective.resolution !== resolution;
+  const selectedIsWindow = Boolean(selected) && !selected.startsWith("screen:");
 
   function confirm(sourceId) {
-    const bitrateKbps = advancedOpen && customBitrate ? Number(customBitrate) : undefined;
-    onSelect(sourceId, withAudio, { resolution, frameRate, bitrateKbps });
+    const bitrateKbps = customBitrate ? Math.max(500, Number(customBitrate)) : undefined;
+    try {
+      if (!switching) {
+        window.localStorage.setItem(CONTENT_TYPE_KEY, contentType);
+        window.localStorage.setItem(AUTO_KEY, auto ? "1" : "0");
+      }
+    } catch {
+      // sem localStorage: só não lembra da preferência.
+    }
+    onSelect(
+      sourceId,
+      withAudio,
+      autoMode ? { auto: true, contentType } : { auto: false, contentType, resolution, frameRate, bitrateKbps }
+    );
   }
 
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true">
       <div className="modal-card">
-        <h3>{title}</h3>
+        <h3>{title ?? t("screenPicker.title")}</h3>
 
         {loading && (
           <div className="mb-4 flex flex-col items-center gap-2 py-6" role="status">
@@ -134,9 +184,42 @@ export default function ScreenSourcePicker({
           </>
         )}
 
+        {selectedIsWindow && (
+          <p className="text-xs text-amber-600 dark:text-amber-400">{t("screenPicker.exclusiveFullscreen")}</p>
+        )}
+
         <div className="flex flex-col gap-3">
+          {!switching && (
           <div className="flex flex-col gap-1 text-sm">
-            <span>Resolução</span>
+            <span>{t("screenPicker.contentLabel")}</span>
+            <div className="quality-pill-group">
+              {SCREEN_CONTENT_TYPES.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className="quality-pill"
+                  aria-pressed={contentType === c}
+                  onClick={() => setContentType(c)}
+                >
+                  {t(`screenPicker.${c}`)}
+                </button>
+              ))}
+            </div>
+            <span className="text-xs text-slate-500 dark:text-slate-400">{t(`screenPicker.${contentType}Hint`)}</span>
+          </div>
+          )}
+          {!switching && (
+          <div className="flex flex-col gap-1">
+            <Toggle checked={auto} onChange={setAuto} label={t("screenPicker.autoLabel")} />
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              {auto ? t("screenPicker.autoHint", { fps: autoScreenFps(contentType, limits) }) : t("screenPicker.manualHint")}
+            </span>
+          </div>
+          )}
+          {!autoMode && (
+            <>
+          <div className="flex flex-col gap-1 text-sm">
+            <span>{t('screenPicker.resolutionLabel')}</span>
             <div className="quality-pill-group">
               {presets.resolutions.map((r) => (
                 <button
@@ -154,7 +237,7 @@ export default function ScreenSourcePicker({
             </div>
           </div>
           <div className="flex flex-col gap-1 text-sm">
-            <span>Taxa de quadros</span>
+            <span>{t("screenPicker.fpsLabel")}</span>
             <div className="quality-pill-group">
               {presets.framerates.map(({ fps, allowed }) => (
                 <button
@@ -172,29 +255,26 @@ export default function ScreenSourcePicker({
             </div>
           </div>
 
-          <div>
-            <button
-              type="button"
-              className="text-sm underline"
-              onClick={() => setAdvancedOpen((v) => !v)}
-            >
-              {advancedOpen ? "Ocultar" : "Mostrar"} configurações avançadas
-            </button>
-            {advancedOpen && (
-              <label className="flex flex-col gap-1 pt-2 text-sm">
-                Taxa de bits (kbps) - vazio usa o automático ({suggestedBitrate} kbps)
-                <input
-                  type="number"
-                  min={500}
-                  max={presets.maxBitrateKbps}
-                  step={100}
-                  placeholder={String(suggestedBitrate)}
-                  value={customBitrate}
-                  onChange={(e) => setCustomBitrate(e.target.value)}
-                />
-              </label>
-            )}
-          </div>
+          {downscaled && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              {t("screenPicker.downscaled", { resolution: effective.resolution, fps: frameRate })}
+            </p>
+          )}
+
+          <label className="flex flex-col gap-1 text-sm">
+            {t('screenPicker.bitrateLabel', { bitrate: suggestedBitrate })}
+            <input
+              type="number"
+              min={500}
+              max={presets.maxBitrateKbps}
+              step={100}
+              placeholder={String(suggestedBitrate)}
+              value={customBitrate}
+              onChange={(e) => setCustomBitrate(e.target.value)}
+            />
+          </label>
+            </>
+          )}
 
           <label className="flex items-center gap-2 text-sm">
             <input
@@ -202,16 +282,16 @@ export default function ScreenSourcePicker({
               checked={withAudio}
               onChange={(e) => setWithAudio(e.target.checked)}
             />
-            Compartilhar áudio do sistema (quando suportado)
+            {t("screenPicker.withAudio")}
           </label>
           <div className="flex gap-2">
-            <button className="modal-cancel" onClick={onCancel}>Cancelar</button>
+            <button className="modal-cancel" onClick={onCancel}>{t("screenPicker.cancel")}</button>
             <button
               className="modal-confirm"
               disabled={!canConfirm}
               onClick={() => confirm(selected)}
             >
-              Compartilhar
+              {t("screenPicker.confirm")}
             </button>
           </div>
         </div>

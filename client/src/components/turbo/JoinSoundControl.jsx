@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { removeJoinSound, setJoinSound } from "../../api/profile.js";
 import { soundboardSrc } from "../../api/soundboard.js";
 import { useAuth } from "../../context/AuthContext.jsx";
+import { getSoundboardVolume } from "../../utils/sounds.js";
 import { turboErrorText } from "../../utils/turboErrors.js";
 import JoinSoundPicker from "./JoinSoundPicker.jsx";
 
@@ -38,6 +39,7 @@ export default function JoinSoundControl() {
   function preview() {
     audioRef.current?.pause();
     audioRef.current = new Audio(soundboardSrc(joinSound.path));
+    audioRef.current.volume = getSoundboardVolume();
     audioRef.current.play().catch(() => {});
   }
 

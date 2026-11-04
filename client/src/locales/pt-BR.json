@@ -315,6 +315,33 @@
     "benefitNameStyle": "Estilo de nome personalizado",
     "cta": "Bora!"
   },
+  "screenPicker": {
+    "title": "Escolha o que compartilhar",
+    "titleSwitch": "Trocar para qual fonte?",
+    "fpsLabel": "Taxa de quadros",
+    "withAudio": "Compartilhar áudio do sistema (quando suportado)",
+    "cancel": "Cancelar",
+    "confirm": "Compartilhar",
+    "resolutionLabel": "Resolução",
+    "bitrateLabel": "Taxa de bits (kbps) - vazio usa o automático ({{bitrate}} kbps)",
+    "autoLabel": "Qualidade automática",
+    "autoHint": "Ajusta a resolução à sua conexão e ao seu PC, mantendo até {{fps}} FPS.",
+    "autoBadge": "Auto · {{resolution}}",
+    "manualHint": "Resolução e FPS fixos. Pode travar se a conexão não aguentar.",
+    "contentLabel": "Tipo de conteúdo",
+    "game": "Jogo / Vídeo",
+    "text": "Texto / Desktop",
+    "gameHint": "Prioriza fluidez (FPS). Se faltar banda, a imagem perde resolução antes.",
+    "textHint": "Prioriza nitidez. Se faltar banda, o FPS cai antes da resolução.",
+    "downscaled": "Seu plano limita o bitrate: a resolução foi reduzida para {{resolution}} para manter os {{fps}} FPS.",
+    "exclusiveFullscreen": "Jogo em tela cheia exclusiva pode aparecer preto ou travado quando capturado como janela. Prefira compartilhar a tela inteira ou colocar o jogo em modo janela sem bordas."
+  },
+  "adminOverview": {
+    "bandwidthTitle": "Banda de mídia",
+    "bandwidthIn": "Entrada",
+    "bandwidthOut": "Saída",
+    "bandwidthTransports": "Conexões de transporte"
+  },
   "turbo": {
     "benefits": {
       "nameStyle": {

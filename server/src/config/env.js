@@ -39,6 +39,10 @@ const envSchema = z
     MEDIASOUP_MIN_PORT: z.coerce.number().int().positive().default(40000),
     MEDIASOUP_MAX_PORT: z.coerce.number().int().positive().default(40100),
 
+    // Camadas temporais no share de tela (fase 6), por codec. 1 = desligado.
+    SCREEN_TEMPORAL_LAYERS_VP8: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(2).default(1)),
+    SCREEN_TEMPORAL_LAYERS_H264: z.preprocess(emptyToUndefined, z.coerce.number().int().min(1).max(2).default(1)),
+
     // Redis: usado para rate limit compartilhado, presença online/offline e
     // cache de mensagens. O adapter do socket.io também usa essa URL quando
     // ENABLE_REDIS_ADAPTER=true (modo multi-instância). Opcional.

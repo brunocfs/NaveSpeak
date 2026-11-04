@@ -15,6 +15,7 @@ import {
   PhoneOff,
   Shrink,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { useMediaSession } from "../context/MediaSessionContext.jsx";
 import { useCall } from "../context/CallContext.jsx";
 import { isElectron, listScreenSources } from "../api/media.js";
@@ -50,6 +51,7 @@ export default function PrivateCallPanel({
   onToggleFullscreen,
   error,
 }) {
+  const { t } = useTranslation();
   const media = useMediaSession();
   const { activeRoster, callPeer, ringing, callExpanded, setCallExpanded, leaveCall } = useCall();
   const [pickerSources, setPickerSources] = useState(null);
@@ -224,7 +226,7 @@ export default function PrivateCallPanel({
       {pickerSources && (
         <ScreenSourcePicker
           sources={pickerSources}
-          title={pickerMode === "switch" ? "Trocar para qual fonte?" : "Escolha o que compartilhar"}
+          title={pickerMode === "switch" ? t("screenPicker.titleSwitch") : t("screenPicker.title")}
           defaultWithAudio={pickerMode === "switch" ? media.screenAudioEnabled : false}
           onSelect={(sourceId, withAudio, quality) => {
             setPickerSources(null);

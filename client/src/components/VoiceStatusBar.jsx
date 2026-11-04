@@ -159,7 +159,7 @@ export default function VoiceStatusBar() {
       {screenPickerSources && (
         <ScreenSourcePicker
           sources={screenPickerSources}
-          title={screenPickerMode === "switch" ? "Trocar para qual fonte?" : "Escolha o que compartilhar"}
+          title={screenPickerMode === "switch" ? t("screenPicker.titleSwitch") : t("screenPicker.title")}
           defaultWithAudio={screenPickerMode === "switch" ? media.screenAudioEnabled : false}
           onSelect={(sourceId, withAudio, quality) => {
             setScreenPickerSources(null);

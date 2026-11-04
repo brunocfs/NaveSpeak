@@ -8,9 +8,18 @@ import {
   requestMicStream,
   assertMediaDevicesAvailable,
   DEFAULT_SCREEN_QUALITY,
+  SCREEN_RESOLUTIONS,
   suggestScreenBitrateKbps,
   clampScreenQuality,
+  FALLBACK_SCREEN_LIMITS,
 } from '../api/media.js';
+import {
+  AUTO_LADDER_HEIGHTS,
+  autoRungKbps,
+  autoScreenFps,
+  buildScreenLadder,
+  createScreenAutoController,
+} from '../utils/screenAutoQuality.js';
 import { useAuth } from './AuthContext.jsx';
 import { useWindowPopout } from '../hooks/useWindowPopout.js';
 import { usePreferences } from './PreferencesContext.jsx';
@@ -30,25 +39,148 @@ import CameraSetupModal from '../components/CameraSetupModal.jsx';
 // movimento) precisa de bem mais banda que uma webcam pra não "lagar" pra
 // quem assiste; a estimativa de banda (BWE) do WebRTC reduz sozinha se a
 // rede real de quem compartilha não aguentar o bitrate pedido.
-function screenProduceOptions(quality) {
-  const { resolution, frameRate, bitrateKbps } = { ...DEFAULT_SCREEN_QUALITY, ...quality };
-  const maxBitrateKbps = bitrateKbps ?? suggestScreenBitrateKbps(resolution, frameRate);
+function screenProduceOptions(quality, codec) {
+  // `quality` já vem de clampScreenQuality (teto do plano aplicado).
+  const { resolution, frameRate, bitrateKbps, contentType } = { ...DEFAULT_SCREEN_QUALITY, ...quality };
+  const maxBitrateKbps = bitrateKbps ?? suggestScreenBitrateKbps(resolution, frameRate, contentType);
   return {
     encodings: [{ maxBitrate: maxBitrateKbps * 1000, maxFramerate: frameRate }],
     codecOptions: {
-      videoGoogleStartBitrate: Math.min(1500, maxBitrateKbps),
+      // ~60% do máximo: sobe rápido sem estourar a banda de quem compartilha.
+      videoGoogleStartBitrate: Math.round(maxBitrateKbps * 0.6),
       videoGoogleMaxBitrate: maxBitrateKbps,
     },
+    ...(codec && { codec }),
   };
 }
 
-// 'detail' (desktop, código, slides) faz o encoder sacrificar fps e manter a
-// nitidez quando a banda aperta - com 'motion' o Chrome derrubava a
-// resolução primeiro e texto virava borrão. 60 fps = jogo/vídeo, aí vale o
-// contrário (fluidez > nitidez).
+// Tipo de conteúdo escolhido no picker. Jogo/vídeo: 'motion' + o encoder
+// sacrifica resolução antes do fps ('maintain-framerate'). Texto/desktop:
+// 'detail' + sacrifica fps antes da nitidez ('maintain-resolution').
+// (Substitui a heurística antiga fps > 30.)
 function screenContentHint(quality) {
-  const { frameRate } = { ...DEFAULT_SCREEN_QUALITY, ...quality };
-  return frameRate > 30 ? 'motion' : 'detail';
+  return quality?.contentType === 'text' ? 'detail' : 'motion';
+}
+function screenDegradationPreference(quality) {
+  return quality?.contentType === 'text' ? 'maintain-resolution' : 'maintain-framerate';
+}
+
+// Aplica no RTCRtpSender do producer de tela: bitrate/fps (só na troca de
+// fonte, o produce já nasce com eles) e degradationPreference. Falha aqui
+// nunca derruba o share - só perde o ajuste fino.
+async function applyScreenSenderParams(sender, quality, withEncodings) {
+  if (!sender) return;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings?.[0]) return;
+    if (withEncodings) {
+      const { maxBitrate, maxFramerate } = screenProduceOptions(quality).encodings[0];
+      params.encodings[0].maxBitrate = maxBitrate;
+      params.encodings[0].maxFramerate = maxFramerate;
+    }
+    params.degradationPreference = screenDegradationPreference(quality);
+    await sender.setParameters(params);
+  } catch (err) {
+    console.warn('[screen] setParameters falhou:', err.message);
+  }
+}
+
+// Aplica um degrau do modo automático: só scaleResolutionDownBy + maxBitrate
+// (fps e captura nunca mudam). Erro: loga e segue, o controlador reaplica na
+// próxima ação.
+async function applyScreenRung(sender, { height, maxBitrateKbps }, captureHeight) {
+  if (!sender) return;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings?.[0]) return;
+    params.encodings[0].scaleResolutionDownBy = Math.max(1, captureHeight / height);
+    params.encodings[0].maxBitrate = maxBitrateKbps * 1000;
+    await sender.setParameters(params);
+  } catch (err) {
+    console.warn('[screen] auto: setParameters falhou:', err.message);
+  }
+}
+
+// encodingInfo.smooth - erro/API ausente conta como smooth (spec fase 7).
+async function encodingSmooth(mimeType, height, fps, bitrateKbps, scalabilityMode) {
+  try {
+    const info = await navigator.mediaCapabilities.encodingInfo({
+      type: 'webrtc',
+      video: { contentType: mimeType, width: Math.round((height * 16) / 9), height, framerate: fps, bitrate: bitrateKbps * 1000, ...(scalabilityMode && { scalabilityMode }) },
+    });
+    return info.smooth !== false;
+  } catch {
+    return true;
+  }
+}
+
+// Maior altura da escada em que o encoder diz smooth (descendo; 0 = só o
+// piso). A própria altura da captura entra como candidata (degrau-topo).
+async function hwMaxHeightFor(mimeType, fps, contentType, limits, captureHeight, scalabilityMode) {
+  const candidates = [...new Set([...AUTO_LADDER_HEIGHTS.filter((h) => h <= captureHeight), captureHeight])].sort((a, b) => b - a);
+  for (const h of candidates) {
+    if (await encodingSmooth(mimeType, h, fps, autoRungKbps(h, fps, contentType, limits), scalabilityMode)) return h;
+  }
+  return 0;
+}
+
+// Refaz a escada do automático pra uma nova altura de captura (troca de fonte
+// ou janela redimensionada), mantém o degrau de mesma altura e reaplica.
+async function retargetScreenAuto(auto, captureHeight, sender) {
+  const hwMaxHeight = await hwMaxHeightFor(auto.mimeType, auto.fps, auto.contentType, auto.limits, captureHeight, auto.scalabilityMode);
+  const ladder = buildScreenLadder({
+    captureHeight, fps: auto.fps, contentType: auto.contentType, limits: auto.limits, hwMaxHeight,
+  });
+  const action = auto.controller.setLadder(ladder, Date.now());
+  auto.captureHeight = captureHeight;
+  await applyScreenRung(sender, action, captureHeight);
+  return action;
+}
+
+// Fase 6: camadas temporais L1T2 no share de tela - só a 60 fps, Chrome/Edge/
+// Electron, com a flag do servidor ligada pro codec e o encoder aceitando L1T2
+// (H264 por hardware precisa continuar powerEfficient). Qualquer dúvida/erro =
+// sem camadas (comportamento de sempre). Spec: .maestri/fase6-layers.md
+async function wantScreenLayers(device, screenLayers, codec, fps, height, bitrateKbps) {
+  if (fps !== 60 || device?.handlerName !== 'Chrome111') return false;
+  const mimeType = codec?.mimeType ?? 'video/VP8';
+  if (!(screenLayers?.[mimeType.toLowerCase() === 'video/h264' ? 'h264' : 'vp8'] >= 2)) return false;
+  try {
+    const info = await navigator.mediaCapabilities.encodingInfo({
+      type: 'webrtc',
+      video: {
+        contentType: mimeType, width: Math.round((height * 16) / 9), height, framerate: 60,
+        bitrate: bitrateKbps * 1000, scalabilityMode: 'L1T2',
+      },
+    });
+    return info.supported === true && (!codec || info.powerEfficient === true);
+  } catch {
+    return false;
+  }
+}
+
+// H264 só se o encoder for POR HARDWARE (powerEfficient) - em software o
+// H264 pesa mais que VP8 e piora o fps. Usa a entrada H264 registrada no
+// device (perfil 42e01f/packetization-mode 1 se houver); sem hardware, sem
+// entrada ou sem mediaCapabilities -> undefined = mantém o padrão (VP8).
+async function pickScreenCodec(device, quality) {
+  try {
+    const entries = device?.rtpCapabilities?.codecs?.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+    if (!entries?.length || !navigator.mediaCapabilities?.encodingInfo) return undefined;
+    const { resolution, frameRate, bitrateKbps } = quality;
+    const { width, height } = SCREEN_RESOLUTIONS.find((r) => r.value === resolution) ?? SCREEN_RESOLUTIONS[1];
+    const info = await navigator.mediaCapabilities.encodingInfo({
+      type: 'webrtc',
+      video: { contentType: 'video/H264', width, height, framerate: frameRate, bitrate: bitrateKbps * 1000 },
+    });
+    if (!info.supported || !info.powerEfficient) return undefined;
+    return (
+      entries.find((c) => c.parameters?.['profile-level-id'] === '42e01f' && c.parameters?.['packetization-mode'] === 1) ??
+      entries[0]
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 // window.naveSpeak.pushToTalk só existe dentro do app Electron (exposto por
@@ -73,6 +205,7 @@ function emitAsync(socket, event, payload) {
       if (err) reject(new Error('O servidor não respondeu a tempo.'));
       else if (response?.error) {
         const e = new Error(response.error);
+        e.fromAck = true; // resposta do servidor (≠ timeout/erro local)
         e.code = response.code;
         e.maxBitrateKbps = response.maxBitrateKbps;
         reject(e);
@@ -341,6 +474,21 @@ export function MediaSessionProvider({ children }) {
   const gainRef = useRef(null);
   const micProducerRef = useRef(null);
   const screenProducerRef = useRef(null);
+  // Modo automático (fase 7): { controller, fps, resolution, captureHeight, mimeType, contentType, limits }
+  // - null no modo manual ou sem compartilhamento.
+  const screenAutoRef = useRef(null);
+  // Fase 6 (camadas temporais): flags do servidor ({vp8, h264}, vindas no
+  // media:join), opções do produce de tela, "não pedir camadas neste share",
+  // pós-checagem pendente ({ticks, hw}), ack do último produce de vídeo e a
+  // última camada temporal que o servidor informou por producerId (viewer).
+  const screenLayersRef = useRef(null);
+  const screenProduceBaseRef = useRef(null);
+  const screenNoLayersRef = useRef(false);
+  const screenLayerCheckRef = useRef(null);
+  const screenAckLayersRef = useRef(null);
+  const screenReproducingRef = useRef(null); // promise do re-produce em andamento
+  const consumerLayersRef = useRef(new Map());
+  const [screenAutoRung, setScreenAutoRung] = useState(null);
   // Producer À PARTE pro áudio do compartilhamento de tela (kind 'audio',
   // appData.source 'screen-audio') - existe só enquanto screenAudioEnabled.
   const screenAudioProducerRef = useRef(null);
@@ -435,6 +583,7 @@ export function MediaSessionProvider({ children }) {
           producerId: data.producerId,
           kind: data.kind,
           rtpParameters: data.rtpParameters,
+          appData: { source: appData?.source }, // só local: pollScreenStats acha o consumer de tela
         });
         consumersRef.current.set(producerId, consumer);
         await emitAsync(socket, 'media:resumeConsumer', {
@@ -465,6 +614,7 @@ export function MediaSessionProvider({ children }) {
       const consumer = consumersRef.current.get(producerId);
       consumer?.close();
       consumersRef.current.delete(producerId);
+      consumerLayersRef.current.delete(producerId);
       removeRemoteStream(producerId);
     }
     function handleStateChanged({ producerId, paused }) {
@@ -656,6 +806,23 @@ export function MediaSessionProvider({ children }) {
     socket.on('media:newProducer', handleNewProducer);
     socket.on('media:producerClosed', handleProducerClosed);
     socket.on('media:producerStateChanged', handleStateChanged);
+    // Camada temporal que o servidor está mandando pra ESTE viewer (null = nenhuma).
+    function handleConsumerLayers({ producerId, temporalLayer }) {
+      consumerLayersRef.current.set(producerId, temporalLayer ?? null);
+    }
+    socket.on('media:consumerLayers', handleConsumerLayers);
+    // Só pra testes da fase 6: força a camada temporal de um consumer de tela.
+    if (import.meta.env.DEV) {
+      window.__nsSetScreenLayer = (producerId, temporalLayer) => {
+        const consumer = consumersRef.current.get(producerId);
+        if (!consumer) return Promise.reject(new Error('consumer não encontrado'));
+        return emitAsync(socket, 'media:setConsumerPreferredLayers', {
+          channelId: channelIdRef.current,
+          consumerId: consumer.id,
+          temporalLayer,
+        });
+      };
+    }
     socket.on('voice:update', handleVoiceUpdate);
     socket.on('soundboard:played', handleSoundboardPlayed);
     socket.on('voice:screenViewers', handleScreenViewers);
@@ -669,6 +836,8 @@ export function MediaSessionProvider({ children }) {
       socket.off('media:newProducer', handleNewProducer);
       socket.off('media:producerClosed', handleProducerClosed);
       socket.off('media:producerStateChanged', handleStateChanged);
+      socket.off('media:consumerLayers', handleConsumerLayers);
+      if (import.meta.env.DEV) delete window.__nsSetScreenLayer;
       socket.off('voice:update', handleVoiceUpdate);
       socket.off('soundboard:played', handleSoundboardPlayed);
       socket.off('voice:screenViewers', handleScreenViewers);
@@ -718,6 +887,9 @@ export function MediaSessionProvider({ children }) {
       setLocalMicStream(null);
       micProducerRef.current = null;
       screenProducerRef.current = null;
+      screenAutoRef.current = null;
+      consumerLayersRef.current.clear();
+      setScreenAutoRung(null);
       screenAudioProducerRef.current = null;
       activeScreenVideoTrackRef.current = null;
       activeScreenAudioTrackRef.current = null;
@@ -982,6 +1154,7 @@ export function MediaSessionProvider({ children }) {
         const device = new Device();
         await device.load({ routerRtpCapabilities: joinData.rtpCapabilities });
         deviceRef.current = device;
+        screenLayersRef.current = joinData.screenLayers ?? null;
 
         const sendParams = await emitAsync(socket, 'media:createTransport', {
           channelId,
@@ -1008,7 +1181,10 @@ export function MediaSessionProvider({ children }) {
             // sempre nascem ligadas, `startMuted` nunca vale pra elas.
             paused: kind === 'audio' ? startMuted : false,
           })
-            .then(({ id }) => callback({ id }))
+            .then(({ id, temporalLayers }) => {
+              if (kind === 'video' && appData?.source === 'screen') screenAckLayersRef.current = temporalLayers ?? null;
+              callback({ id });
+            })
             .catch(errback);
         });
         watchTransportState(sendTransport, 'send');
@@ -1325,12 +1501,13 @@ export function MediaSessionProvider({ children }) {
   );
 
   const closeProducer = useCallback(
-    async (producer) => {
+    async (producer, { reproduce = false } = {}) => {
       if (!producer) return;
       try {
         await emitAsync(socket, 'media:closeProducer', {
           channelId: channelIdRef.current,
           producerId: producer.id,
+          ...(reproduce ? { reproduce: true } : {}),
         });
       } catch (err) {
         console.error(err);
@@ -1398,13 +1575,36 @@ export function MediaSessionProvider({ children }) {
         return;
       }
       setError(null);
+      if (!retried) screenNoLayersRef.current = false; // 'sem camadas neste share' vale também no retry do teto
+      screenLayerCheckRef.current = null;
       // Teto resolvido pelo servidor (useTurboLimits), lido no INÍCIO do
       // compartilhamento: mudança de modo só vale no próximo.
       const q = clampScreenQuality(quality, turboLimitsRef.current);
       let stream = null;
       let producer = null;
       try {
-        const captured = await requestScreenStream(sourceId, { withAudio, ...q });
+        // Automático: fps fixo (jogo 60/texto 30; 30 se 720p60 não for smooth no
+        // codec escolhido) e captura na resolução-teto do plano; a escada de
+        // degraus é montada depois, com a altura REAL capturada.
+        let auto = null;
+        if (q.auto) {
+          const limits = { ...FALLBACK_SCREEN_LIMITS, ...turboLimitsRef.current };
+          let fps = autoScreenFps(q.contentType, limits);
+          // codec escolhido com referência 720p (a escada filtra o resto por smooth)
+          const codec = await pickScreenCodec(deviceRef.current, {
+            resolution: '720p',
+            frameRate: fps,
+            bitrateKbps: autoRungKbps(720, fps, q.contentType, limits),
+          });
+          const mimeType = codec?.mimeType ?? 'video/VP8';
+          if (fps === 60 && !(await encodingSmooth(mimeType, 720, 60, autoRungKbps(720, 60, q.contentType, limits)))) fps = 30;
+          auto = { fps, codec, mimeType, limits, resolution: limits.screenMaxResolution };
+        }
+        const captured = await requestScreenStream(sourceId, {
+          withAudio,
+          ...q,
+          ...(auto && { resolution: auto.resolution, frameRate: auto.fps }),
+        });
         stream = captured.stream;
         const { hasAudio, audioError } = captured;
         const [track] = stream.getVideoTracks();
@@ -1420,13 +1620,102 @@ export function MediaSessionProvider({ children }) {
           stopScreenShareRef.current();
         });
 
-        producer = await sendTransportRef.current.produce({
-          track,
-          ...screenProduceOptions(q),
-          appData: { source: 'screen' },
-        });
+        let produceOptions;
+        let codec;
+        if (auto) {
+          codec = auto.codec;
+          const captureHeight =
+            track.getSettings().height ?? SCREEN_RESOLUTIONS.find((r) => r.value === auto.resolution)?.height ?? 1080;
+          // Camadas (fase 6): decide ANTES do hwMaxHeight, que passa a medir com L1T2.
+          if (
+            !screenNoLayersRef.current &&
+            (await wantScreenLayers(
+              deviceRef.current, screenLayersRef.current, codec, auto.fps, 720,
+              autoRungKbps(720, auto.fps, q.contentType, auto.limits)
+            ))
+          ) {
+            auto.scalabilityMode = 'L1T2';
+          }
+          const hwMaxHeight = await hwMaxHeightFor(
+            auto.mimeType, auto.fps, q.contentType, auto.limits, captureHeight, auto.scalabilityMode
+          );
+          const ladder = buildScreenLadder({
+            captureHeight, fps: auto.fps, contentType: q.contentType, limits: auto.limits, hwMaxHeight,
+          });
+          const controller = createScreenAutoController(ladder, Date.now(), auto.fps);
+          const topKbps = ladder[ladder.length - 1].bitrateKbps;
+          // maxBitrate do topo durante o aquecimento: o estimador de banda sonda até lá.
+          produceOptions = {
+            encodings: [
+              {
+                maxBitrate: topKbps * 1000,
+                maxFramerate: auto.fps,
+                scaleResolutionDownBy: Math.max(1, captureHeight / controller.start.height),
+                ...(auto.scalabilityMode && { scalabilityMode: auto.scalabilityMode }),
+              },
+            ],
+            codecOptions: { videoGoogleStartBitrate: Math.round(topKbps * 0.6), videoGoogleMaxBitrate: topKbps },
+            ...(codec && { codec }),
+          };
+          screenAutoRef.current = { controller, captureHeight, ...auto, contentType: q.contentType };
+          setScreenAutoRung(controller.start.height);
+        } else {
+          codec = await pickScreenCodec(deviceRef.current, q);
+          produceOptions = screenProduceOptions(q, codec);
+          const { height } = SCREEN_RESOLUTIONS.find((r) => r.value === q.resolution) ?? SCREEN_RESOLUTIONS[1];
+          if (
+            !screenNoLayersRef.current &&
+            (await wantScreenLayers(deviceRef.current, screenLayersRef.current, codec, q.frameRate, height, q.bitrateKbps))
+          ) {
+            produceOptions.encodings[0].scalabilityMode = 'L1T2';
+          }
+        }
+        if (import.meta.env.DEV) console.info('[screen-stats] codec escolhido', codec?.mimeType ?? 'VP8 (padrão)');
+        // Com camadas: stopTracks:false - um produce que falha ou um re-produce
+        // sem camadas (pós-checagem) reaproveita a MESMA track, que o producer
+        // pararia sozinho ao fechar. As tracks são paradas em stopScreenShare.
+        const layered = Boolean(produceOptions.encodings[0].scalabilityMode);
+        screenAckLayersRef.current = null;
+        try {
+          producer = await sendTransportRef.current.produce({
+            track,
+            ...produceOptions,
+            ...(layered && { stopTracks: false }),
+            appData: { source: 'screen' },
+          });
+        } catch (err) {
+          // Falhou com scalabilityMode (erro que NÃO veio do ack do servidor):
+          // uma nova tentativa sem camadas, mesma track.
+          if (!layered || err.fromAck) throw err;
+          console.warn('[screen] produce com L1T2 falhou, tentando sem camadas:', err.message);
+          screenNoLayersRef.current = true;
+          if (screenAutoRef.current) screenAutoRef.current.scalabilityMode = undefined;
+          const enc = { ...produceOptions.encodings[0] };
+          delete enc.scalabilityMode;
+          produceOptions = { ...produceOptions, encodings: [enc] };
+          producer = await sendTransportRef.current.produce({ track, ...produceOptions, appData: { source: 'screen' } });
+        }
+        screenProduceBaseRef.current = produceOptions;
         screenProducerRef.current = producer;
+        // Logo após o produce: com stopTracks:false, sair da voz daqui pra frente
+        // só para a track se o stream já estiver no estado (ver limpeza do leaveVoice).
         setLocalScreenStream(stream);
+        await applyScreenSenderParams(producer.rtpSender, q, false);
+        if (produceOptions.encodings[0].scalabilityMode) {
+          if (screenAckLayersRef.current === 1) {
+            // Servidor removeu as camadas (flag mudou): não paga o custo à toa.
+            try {
+              const params = producer.rtpSender.getParameters();
+              params.encodings[0].scalabilityMode = 'L1T1';
+              await producer.rtpSender.setParameters(params);
+            } catch (err) {
+              console.warn('[screen] L1T1 falhou:', err.message);
+            }
+            if (screenAutoRef.current) screenAutoRef.current.scalabilityMode = undefined;
+          } else {
+            screenLayerCheckRef.current = { ticks: 0, hw: Boolean(codec) };
+          }
+        }
         setSharingScreen(true);
         // "shareScreen" toca via handleVoiceUpdate (voice:update, mesmo
         // motivo do comentário em joinVoice acima) - o broadcast que marca
@@ -1439,6 +1728,10 @@ export function MediaSessionProvider({ children }) {
         // produce recusado (moderador travou mídia, transport caiu): sem
         // isso a captura seguia viva - indicador de "compartilhando" do SO
         // aceso e loopback de áudio nativo mandando PCM à toa.
+        if (!producer) {
+          screenAutoRef.current = null;
+          setScreenAutoRung(null);
+        }
         if (!producer && stream) {
           if (stream.getVideoTracks().includes(activeScreenVideoTrackRef.current)) {
             activeScreenVideoTrackRef.current = null;
@@ -1461,8 +1754,11 @@ export function MediaSessionProvider({ children }) {
   );
 
   const stopScreenShare = useCallback(async () => {
+    await screenReproducingRef.current; // re-produce sem camadas em andamento (fase 6)
     await closeProducer(screenProducerRef.current);
     screenProducerRef.current = null;
+    screenAutoRef.current = null;
+    setScreenAutoRung(null);
     activeScreenVideoTrackRef.current = null;
     if (screenAudioProducerRef.current) await stopScreenAudioRef.current();
     setLocalScreenStream((stream) => {
@@ -1476,6 +1772,15 @@ export function MediaSessionProvider({ children }) {
     stopScreenShareRef.current = stopScreenShare;
   }, [stopScreenShare]);
 
+  // Tipo de conteúdo da sessão de tela atual (o picker na troca de fonte usa
+  // este, não o do localStorage).
+  const getScreenContentType = useCallback(
+    () =>
+      screenAutoRef.current?.contentType ??
+      (activeScreenVideoTrackRef.current?.contentHint === 'detail' ? 'text' : 'game'),
+    []
+  );
+
   // Troca a fonte compartilhada (outra tela/janela/app) SEM encerrar o
   // compartilhamento - o vídeo troca via producer.replaceTrack, que só mexe
   // no RTCRtpSender local: mesmo producerId, mesmo consumer do lado de quem
@@ -1488,23 +1793,36 @@ export function MediaSessionProvider({ children }) {
   // isso nunca afeta o vídeo, que já trocou por replaceTrack acima.
   const switchScreenSource = useCallback(
     async (sourceId, { withAudio, quality } = {}) => {
+      await screenReproducingRef.current; // re-produce sem camadas em andamento (fase 6)
       if (!screenProducerRef.current) {
         // Sem compartilhamento ativo pra trocar - trata como um início normal.
         return shareScreen(sourceId, { withAudio, quality });
       }
       setError(null);
-      const q = quality && clampScreenQuality(quality, turboLimitsRef.current);
-      const wantAudio = withAudio ?? screenAudioEnabled;
+      // Sessão automática: fps/resolução de captura ficam os do início. Sessão
+      // manual: um quality "auto" do picker é ignorado (mantém o modo atual).
+      const autoSession = screenAutoRef.current;
+      // O tipo de conteúdo é o da SESSÃO (o picker não o oferece na troca): hint,
+      // bitrate sugerido e degradationPreference seguem ele, não o do picker.
       const prevTrack = activeScreenVideoTrackRef.current;
+      const sessionQ = { contentType: getScreenContentType() };
+      const q =
+        !autoSession && quality?.auto
+          ? undefined
+          : quality && clampScreenQuality({ ...quality, ...sessionQ }, turboLimitsRef.current);
+      const wantAudio = withAudio ?? screenAudioEnabled;
       let stream = null;
       let replaced = false;
       try {
-        const captured = await requestScreenStream(sourceId, { withAudio: wantAudio, ...q });
+        const captured = await requestScreenStream(sourceId, {
+          withAudio: wantAudio,
+          ...(autoSession ? { resolution: autoSession.resolution, frameRate: autoSession.fps } : q),
+        });
         stream = captured.stream;
         const { hasAudio, audioError } = captured;
         const [newTrack] = stream.getVideoTracks();
         // Sem `quality` (troca só de fonte) mantém o hint da captura atual.
-        newTrack.contentHint = q ? screenContentHint(q) : prevTrack?.contentHint || screenContentHint();
+        newTrack.contentHint = screenContentHint(sessionQ);
         // ANTES de qualquer stop() da track antiga (mais abaixo) - é essa
         // atribuição que faz o 'ended' dela ser ignorado como "própria
         // troca", ver comentário de activeScreenVideoTrackRef no topo.
@@ -1535,16 +1853,15 @@ export function MediaSessionProvider({ children }) {
         // maxBitrate/maxFramerate direto no RTCRtpSender por baixo do
         // producer (API padrão WebRTC, mediasoup-client expõe via
         // `producer.rtpSender`).
-        if (q && screenProducerRef.current.rtpSender) {
-          const sender = screenProducerRef.current.rtpSender;
-          const params = sender.getParameters();
-          if (params.encodings?.[0]) {
-            const { maxBitrate, maxFramerate } = screenProduceOptions(q).encodings[0];
-            params.encodings[0].maxBitrate = maxBitrate;
-            params.encodings[0].maxFramerate = maxFramerate;
-            await sender.setParameters(params);
-          }
-        }
+        if (autoSession) {
+          // Escada nova com a altura capturada agora; reaplica o degrau (o scale muda).
+          const action = await retargetScreenAuto(
+            autoSession,
+            newTrack.getSettings().height ?? autoSession.captureHeight,
+            screenProducerRef.current.rtpSender
+          );
+          setScreenAutoRung(action.height);
+        } else if (q) await applyScreenSenderParams(screenProducerRef.current.rtpSender, { ...q, ...sessionQ }, true);
 
         if (screenAudioProducerRef.current) await stopScreenAudioRef.current();
         if (hasAudio) await startScreenAudio(stream.getAudioTracks()[0]);
@@ -1827,6 +2144,214 @@ export function MediaSessionProvider({ children }) {
     return () => clearInterval(interval);
   }, [connected, pollNetworkStats]);
 
+  // Pós-checagem das camadas falhou (encoder caiu pra software / sem L1T2): fecha
+  // o producer e produz de novo SEM camadas com a mesma track e o degrau atual
+  // - setParameters('L1T1') não bastaria, o producer no servidor seguiria SVC.
+  const reproduceScreenWithoutLayers = useCallback(() => {
+    if (screenReproducingRef.current) return screenReproducingRef.current;
+    const run = (async () => {
+      const old = screenProducerRef.current;
+      const base = screenProduceBaseRef.current;
+      screenLayerCheckRef.current = null;
+      screenNoLayersRef.current = true;
+      const auto = screenAutoRef.current;
+      if (auto) auto.scalabilityMode = undefined;
+      if (!old || !base || !activeScreenVideoTrackRef.current || !sendTransportRef.current) return;
+      try {
+        let cur = {};
+        try {
+          cur = old.rtpSender?.getParameters().encodings?.[0] ?? {};
+        } catch {
+          // sem parâmetros atuais: usa os do produce original
+        }
+        const enc = { ...base.encodings[0] };
+        delete enc.scalabilityMode;
+        if (cur.maxBitrate) enc.maxBitrate = cur.maxBitrate;
+        if (cur.scaleResolutionDownBy) enc.scaleResolutionDownBy = cur.scaleResolutionDownBy;
+        await closeProducer(old, { reproduce: true });
+        // Relê DEPOIS do close: o share pode ter parado (stopScreenShare) ou a
+        // fonte trocado enquanto esperava.
+        const track = activeScreenVideoTrackRef.current;
+        if (!track || track.readyState === 'ended') return;
+        const producer = await sendTransportRef.current.produce({
+          track,
+          ...base,
+          encodings: [enc],
+          appData: { source: 'screen' },
+        });
+        if (activeScreenVideoTrackRef.current !== track) {
+          await closeProducer(producer); // share parou/trocou durante o produce
+          return;
+        }
+        screenProduceBaseRef.current = { ...base, encodings: [enc] };
+        screenProducerRef.current = producer;
+        await applyScreenSenderParams(
+          producer.rtpSender,
+          { contentType: auto?.contentType ?? (track.contentHint === 'detail' ? 'text' : 'game') },
+          false
+        );
+        // A escada foi medida com L1T2 - refaz sem ele e reaplica o degrau.
+        if (auto && screenAutoRef.current === auto) {
+          const action = await retargetScreenAuto(auto, track.getSettings().height ?? auto.captureHeight, producer.rtpSender);
+          setScreenAutoRung(action.height);
+        }
+        screenStatsPrevRef.current.delete('send');
+      } catch (err) {
+        console.error('[screen] re-produce sem camadas falhou:', err);
+        stopScreenShareRef.current();
+      }
+    })().finally(() => {
+      if (screenReproducingRef.current === run) screenReproducingRef.current = null;
+    });
+    screenReproducingRef.current = run;
+    return run;
+  }, [closeProducer]);
+
+  // Telemetria do compartilhamento de tela (Fase 0 FPS/qualidade) - SÓ leitura,
+  // loga console.info('[screen-stats] send'|'recv', {...}) a cada 2s enquanto
+  // há producer de tela (send) e/ou consumer de tela (recv). Taxas (bitrate,
+  // QP médio, atraso de jitter buffer) são delta entre duas leituras.
+  const screenStatsPrevRef = useRef(new Map());
+  const screenPollingRef = useRef(false);
+  const pollScreenStats = useCallback(async () => {
+    if (screenPollingRef.current) return;
+    screenPollingRef.current = true;
+    try {
+    const prevMap = screenStatsPrevRef.current;
+    const rate = (key, stat, field, per) => {
+      const prev = prevMap.get(key);
+      if (!prev) return null;
+      const dv = stat[field] - prev[field];
+      const dp = per === 't' ? (stat.timestamp - prev.timestamp) / 1000 : stat[per] - prev[per];
+      return dp > 0 ? dv / dp : null;
+    };
+    const round = (n, d = 1) => (Number.isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
+    const perSec = (v) => (v == null ? null : v * 1000); // rate() null (1º tick) não vira 0
+    const pick = (report, type, kind) => {
+      for (const s of report.values()) {
+        if (s.type === type && (!kind || (s.kind ?? s.mediaType) === kind)) return s;
+      }
+      return null;
+    };
+    const live = new Set();
+    try {
+      const producer = screenProducerRef.current;
+      if (producer && !producer.closed) {
+        const report = await producer.getStats();
+        const out = pick(report, 'outbound-rtp', 'video');
+        if (out) {
+          live.add('send');
+          const src = pick(report, 'media-source', 'video');
+          const transport = pick(report, 'transport');
+          const pair =
+            (transport?.selectedCandidatePairId && report.get(transport.selectedCandidatePairId)) ||
+            pick(report, 'candidate-pair');
+          const local = pair && report.get(pair.localCandidateId);
+          const codec = out.codecId && report.get(out.codecId);
+          const sentBps = rate('send', out, 'bytesSent', 't');
+          const stats = {
+            codec: codec?.mimeType,
+            encoder: out.encoderImplementation,
+            powerEfficientEncoder: out.powerEfficientEncoder,
+            fps: out.framesPerSecond,
+            sourceFps: src?.framesPerSecond,
+            size: `${out.frameWidth}x${out.frameHeight}`,
+            limitReason: out.qualityLimitationReason,
+            limitDurations: out.qualityLimitationDurations,
+            avgQp: round(rate('send', out, 'qpSum', 'framesEncoded')),
+            targetKbps: round(out.targetBitrate / 1000, 0),
+            sentKbps: round(sentBps == null ? null : (sentBps * 8) / 1000, 0),
+            availKbps: round(pair?.availableOutgoingBitrate / 1000, 0),
+            rttMs: round(pair?.currentRoundTripTime * 1000, 0),
+            protocol: local?.protocol,
+            nack: out.nackCount,
+            pli: out.pliCount,
+            fir: out.firCount,
+            // perda do envio: quem reporta é o lado remoto (remote-inbound-rtp)
+            packetsLost: pick(report, 'remote-inbound-rtp', 'video')?.packetsLost,
+            scalabilityMode: out.scalabilityMode,
+            layers: screenAckLayersRef.current, // temporalLayers do ack do servidor
+          };
+          // Modo automático: este tick alimenta o controlador (fase 7).
+          const auto = screenAutoRef.current;
+          if (auto) {
+            // Janela redimensionada: a altura capturada mudou -> escada nova.
+            const liveHeight = activeScreenVideoTrackRef.current?.getSettings().height;
+            let action = null;
+            if (liveHeight && liveHeight !== auto.captureHeight) {
+              action = await retargetScreenAuto(auto, liveHeight, producer.rtpSender);
+            }
+            const availBps = pair?.availableOutgoingBitrate;
+            action ??= auto.controller.next(
+              {
+                fps: out.framesPerSecond,
+                sourceFps: src?.framesPerSecond,
+                limitReason: out.qualityLimitationReason,
+                availKbps: availBps == null ? null : availBps / 1000,
+              },
+              Date.now()
+            );
+            if (action) {
+              setScreenAutoRung(action.height);
+              await applyScreenRung(producer.rtpSender, action, auto.captureHeight);
+            }
+            stats.auto = { phase: auto.controller.state.phase, height: action?.height ?? null, frameHeight: out.frameHeight };
+          }
+          if (import.meta.env.DEV) console.info('[screen-stats] send', stats);
+          prevMap.set('send', out);
+          // Pós-checagem das camadas no 3º tick (~6 s): hardware perdido ou
+          // scalabilityMode diferente de L1T2 -> re-produce sem camadas.
+          const check = screenLayerCheckRef.current;
+          if (check && ++check.ticks >= 3) {
+            if ((check.hw && out.powerEfficientEncoder === false) || out.scalabilityMode !== 'L1T2') {
+              console.warn('[screen-stats] camadas reprovadas, re-produce sem L1T2', {
+                powerEfficientEncoder: out.powerEfficientEncoder,
+                scalabilityMode: out.scalabilityMode,
+              });
+              await reproduceScreenWithoutLayers();
+            } else {
+              screenLayerCheckRef.current = null;
+            }
+          }
+        }
+      }
+      // recv só alimenta o log de DEV: em produção nem chama getStats.
+      if (import.meta.env.DEV) for (const [producerId, consumer] of consumersRef.current) {
+        if (consumer.appData?.source !== 'screen' || consumer.closed) continue;
+        const report = await consumer.getStats();
+        const inb = pick(report, 'inbound-rtp', 'video');
+        if (!inb) continue;
+        const key = `recv:${producerId}`;
+        live.add(key);
+        const codec = inb.codecId && report.get(inb.codecId);
+        console.info('[screen-stats] recv', producerId, {
+          codec: codec?.mimeType,
+          fps: inb.framesPerSecond,
+          size: `${inb.frameWidth}x${inb.frameHeight}`,
+          framesDropped: inb.framesDropped,
+          freezeCount: inb.freezeCount,
+          totalFreezesDuration: inb.totalFreezesDuration,
+          jitterBufferDelayMs: round(perSec(rate(key, inb, 'jitterBufferDelay', 'jitterBufferEmittedCount')), 0),
+          packetsLost: inb.packetsLost,
+          temporalLayer: consumerLayersRef.current.get(producerId) ?? null, // media:consumerLayers
+        });
+        prevMap.set(key, inb);
+      }
+    } catch {
+      // transição (producer/consumer fechando) - tenta no próximo tick.
+    }
+    for (const key of prevMap.keys()) if (!live.has(key)) prevMap.delete(key);
+    } finally {
+      screenPollingRef.current = false;
+    }
+  }, [reproduceScreenWithoutLayers]);
+
+  useEffect(() => {
+    if (!connected) return;
+    const interval = setInterval(pollScreenStats, 2000);
+    return () => clearInterval(interval);
+  }, [connected, pollScreenStats]);
+
   const value = useMemo(
     () => ({
       connected,
@@ -1855,6 +2380,8 @@ export function MediaSessionProvider({ children }) {
       switchScreenSource,
       screenAudioEnabled,
       screenViewers,
+      screenAutoRung,
+      getScreenContentType,
       soundboardSpeakers,
       setWatchingScreen,
       triggerSoundboardSound,
@@ -1901,6 +2428,8 @@ export function MediaSessionProvider({ children }) {
       switchScreenSource,
       screenAudioEnabled,
       screenViewers,
+      screenAutoRung,
+      getScreenContentType,
       soundboardSpeakers,
       setWatchingScreen,
       triggerSoundboardSound,

@@ -315,6 +315,33 @@
     "benefitNameStyle": "Custom name style",
     "cta": "Let's go!"
   },
+  "screenPicker": {
+    "title": "Choose what to share",
+    "titleSwitch": "Switch to which source?",
+    "fpsLabel": "Frame rate",
+    "withAudio": "Share system audio (when supported)",
+    "cancel": "Cancel",
+    "confirm": "Share",
+    "resolutionLabel": "Resolution",
+    "bitrateLabel": "Bitrate (kbps) - empty uses automatic ({{bitrate}} kbps)",
+    "autoLabel": "Automatic quality",
+    "autoHint": "Adjusts resolution to your connection and PC while keeping up to {{fps}} FPS.",
+    "autoBadge": "Auto · {{resolution}}",
+    "manualHint": "Fixed resolution and FPS. May stutter if your connection can't keep up.",
+    "contentLabel": "Content type",
+    "game": "Game / Video",
+    "text": "Text / Desktop",
+    "gameHint": "Prioritizes smoothness (FPS). If bandwidth is short, resolution drops first.",
+    "textHint": "Prioritizes sharpness. If bandwidth is short, FPS drops before resolution.",
+    "downscaled": "Your plan limits the bitrate: resolution was lowered to {{resolution}} to keep {{fps}} FPS.",
+    "exclusiveFullscreen": "A game in exclusive fullscreen may show up black or frozen when captured as a window. Prefer sharing the entire screen or running the game in borderless windowed mode."
+  },
+  "adminOverview": {
+    "bandwidthTitle": "Media bandwidth",
+    "bandwidthIn": "Inbound",
+    "bandwidthOut": "Outbound",
+    "bandwidthTransports": "Transport connections"
+  },
   "turbo": {
     "benefits": {
       "nameStyle": {

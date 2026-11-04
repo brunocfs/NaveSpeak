@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 
 import {
   Settings,
@@ -129,6 +130,7 @@ export default function RoomPage(serverId) {
   // media vem do MediaSessionProvider (montado em App.jsx, acima das rotas),
   // não de um hook local aqui - assim sair da tela da sala não desconecta a
   // chamada. Ver context/MediaSessionContext.jsx.
+  const { t } = useTranslation();
   const media = useMediaSession();
   const preferences = usePreferences();
   // Nó onde o VoicePanel (global, montado em App.jsx) deve portar seu
@@ -1478,11 +1480,7 @@ export default function RoomPage(serverId) {
       {screenPickerSources && (
         <ScreenSourcePicker
           sources={screenPickerSources}
-          title={
-            screenPickerMode === "switch"
-              ? "Trocar para qual fonte?"
-              : "Escolha o que compartilhar"
-          }
+          title={screenPickerMode === "switch" ? t("screenPicker.titleSwitch") : t("screenPicker.title")}
           defaultWithAudio={
             screenPickerMode === "switch" ? media.screenAudioEnabled : false
           }

@@ -42,6 +42,7 @@ export const metrics = {
   ),
   voiceJoinDenied: counter('voice_join_denied_total', 'Voice room joins denied', ['reason']),
   webrtcStateChanges: counter('webrtc_transport_state_changes_total', 'Server-side WebRTC transport state changes', ['type', 'state']),
+  screenConsumerLayerChanges: counter('screen_consumer_layer_changes_total', 'Temporal layer changes on screen-share consumers', ['temporal']),
   webrtcFailures: counter('webrtc_failures_total', 'WebRTC negotiation/transport failures', ['stage']),
 
   dbDuration: histogram(

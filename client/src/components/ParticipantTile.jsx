@@ -64,6 +64,8 @@ export default function ParticipantTile({
   // derivar só do lado de quem compartilha. [{userId, username}] - a contagem
   // é só o tamanho da lista, o hover mostra os nomes.
   viewers = [],
+  // Só no tile da PRÓPRIA tela em modo automático: altura atual do degrau.
+  autoRung = null,
   // Ocultar (webcam OU tela, conforme quem monta o tile decide - ver
   // VoicePanel.jsx) é uma escolha 100% LOCAL de quem está vendo: nunca
   // chega no servidor, nunca afeta o que os outros participantes veem.
@@ -247,6 +249,11 @@ export default function ParticipantTile({
               mostra a lista de nomes, num popover CSS puro (mesmo padrão
               group-hover do slider de volume ao lado) - sem tooltip nativo
               (`title`) junto, ficaria duplicado. */}
+          {kind === "screen" && autoRung != null && (
+            <span className="rounded-full bg-black/50 px-2 py-0.5 text-[11px] font-semibold text-white">
+              {t("screenPicker.autoBadge", { resolution: `${autoRung}p` })}
+            </span>
+          )}
           {kind === "screen" && (
             <div className="group/viewers relative flex items-center gap-1 rounded-full bg-black/50 px-1.5 py-0.5 text-[11px] font-medium text-white">
               <Users className="size-3 shrink-0" />

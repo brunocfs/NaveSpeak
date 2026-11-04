@@ -315,6 +315,33 @@
     "benefitNameStyle": "Estilo de nombre personalizado",
     "cta": "¡Vamos!"
   },
+  "screenPicker": {
+    "title": "Elige qué compartir",
+    "titleSwitch": "¿Cambiar a qué fuente?",
+    "fpsLabel": "Tasa de fotogramas",
+    "withAudio": "Compartir audio del sistema (cuando sea compatible)",
+    "cancel": "Cancelar",
+    "confirm": "Compartir",
+    "resolutionLabel": "Resolución",
+    "bitrateLabel": "Tasa de bits (kbps) - vacío usa el automático ({{bitrate}} kbps)",
+    "autoLabel": "Calidad automática",
+    "autoHint": "Ajusta la resolución a tu conexión y tu PC, manteniendo hasta {{fps}} FPS.",
+    "autoBadge": "Auto · {{resolution}}",
+    "manualHint": "Resolución y FPS fijos. Puede trabarse si tu conexión no aguanta.",
+    "contentLabel": "Tipo de contenido",
+    "game": "Juego / Vídeo",
+    "text": "Texto / Escritorio",
+    "gameHint": "Prioriza la fluidez (FPS). Si falta ancho de banda, baja antes la resolución.",
+    "textHint": "Prioriza la nitidez. Si falta ancho de banda, bajan los FPS antes que la resolución.",
+    "downscaled": "Tu plan limita el bitrate: la resolución se redujo a {{resolution}} para mantener {{fps}} FPS.",
+    "exclusiveFullscreen": "Un juego en pantalla completa exclusiva puede verse negro o congelado al capturarlo como ventana. Prefiere compartir la pantalla completa o poner el juego en modo ventana sin bordes."
+  },
+  "adminOverview": {
+    "bandwidthTitle": "Ancho de banda de medios",
+    "bandwidthIn": "Entrada",
+    "bandwidthOut": "Salida",
+    "bandwidthTransports": "Conexiones de transporte"
+  },
   "turbo": {
     "benefits": {
       "nameStyle": {

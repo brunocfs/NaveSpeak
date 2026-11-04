@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { usePreferences } from "../context/PreferencesContext.jsx";
 import { getSocket } from "../api/socket.js";
 import { soundboardSrc } from "../api/soundboard.js";
+import { getSoundboardVolume } from "../utils/sounds.js";
 
 // Um <audio> por participante remoto com mic (ou por compartilhamento de
 // tela com áudio) - tocando sempre, INDEPENDENTE do tile dele aparecer no
@@ -99,9 +100,11 @@ export default function RemoteAudioPlayers({
     const socket = getSocket();
     function onJoinSound({ userId, filePath }) {
       const c = joinRef.current;
-      if (!filePath || c.deafened || c.isLocallyMuted?.(userId)) return;
+      // Volume dos efeitos sonoros (Preferências) 0 = mudo, não toca.
+      const sfx = getSoundboardVolume();
+      if (!filePath || c.deafened || c.isLocallyMuted?.(userId) || sfx <= 0) return;
       const audio = new Audio(soundboardSrc(filePath));
-      audio.volume = Math.min(1, Math.max(0, ((c.getUserVolume ? c.getUserVolume(userId) : 100) * c.master) / 100));
+      audio.volume = Math.min(1, Math.max(0, ((c.getUserVolume ? c.getUserVolume(userId) : 100) * c.master * sfx) / 100));
       if (c.outputDeviceId && typeof audio.setSinkId === "function") audio.setSinkId(c.outputDeviceId).catch(() => {});
       audio.play().catch(() => {});
     }

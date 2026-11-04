@@ -23,6 +23,10 @@ function updateSessionGauge() {
 // Painel admin (adminStats.routes.js) - só contagens desta instância.
 export const countMediaRooms = () => ({ rooms: rooms.size, peers: countPeers() });
 
+// Painel admin - só os objetos transport (sem ids/rooms/peers), p/ agregação de banda.
+export const listTransports = () =>
+  [...rooms.values()].flatMap((room) => [...room.peers.values()].flatMap((peer) => [...peer.transports.values()]));
+
 // roomId -> Promise<room> enquanto o router ainda está sendo criado. Sem
 // isso, dois media:join simultâneos num canal vazio criavam DOIS routers: o
 // segundo sobrescrevia o primeiro em `rooms` (router nunca fechado, vazando
