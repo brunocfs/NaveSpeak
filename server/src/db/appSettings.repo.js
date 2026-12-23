@@ -1,6 +1,7 @@
 // Queries parametrizadas ($1, $2, ...) - nunca concatenar entrada do usuário na string SQL.
 import { pool } from '../config/db.js';
 import { normalizeCatalog } from '../utils/turbo.js';
+import { DEFAULT_GAME_CATALOG } from '../utils/gameCatalog.js';
 
 const DEFAULTS = {
   soundboardMaxSounds: 20,
@@ -9,9 +10,10 @@ const DEFAULTS = {
   userBackgroundsServerEnabled: false,
   userBackgroundsMaxCount: 10,
   turboBenefits: normalizeCatalog({}),
+  gameCatalog: DEFAULT_GAME_CATALOG,
 };
 const COLUMNS =
-  'soundboard_max_sounds, soundboard_max_duration_ms, soundboard_max_bytes, user_backgrounds_server_enabled, user_backgrounds_max_count, turbo_benefits';
+  'soundboard_max_sounds, soundboard_max_duration_ms, soundboard_max_bytes, user_backgrounds_server_enabled, user_backgrounds_max_count, turbo_benefits, game_catalog';
 
 function toClient(row) {
   if (!row) return { ...DEFAULTS };
@@ -22,6 +24,7 @@ function toClient(row) {
     userBackgroundsServerEnabled: row.user_backgrounds_server_enabled,
     userBackgroundsMaxCount: row.user_backgrounds_max_count,
     turboBenefits: normalizeCatalog(row.turbo_benefits),
+    gameCatalog: row.game_catalog ?? DEFAULT_GAME_CATALOG,
   };
 }
 
@@ -49,6 +52,7 @@ export async function updateAppSettings({
   userBackgroundsServerEnabled,
   userBackgroundsMaxCount,
   turboBenefits,
+  gameCatalog,
 } = {}) {
   await getAppSettings(); // garante que a linha existe antes do UPDATE
   const fields = [];
@@ -61,6 +65,8 @@ export async function updateAppSettings({
   if (userBackgroundsMaxCount !== undefined) { fields.push(`user_backgrounds_max_count = $${i++}`); values.push(userBackgroundsMaxCount); }
   // Catálogo TURBO: objeto inteiro (ver turboCatalogSchema), sem merge.
   if (turboBenefits !== undefined) { fields.push(`turbo_benefits = $${i++}::jsonb`); values.push(JSON.stringify(turboBenefits)); }
+  // Catálogo de jogos: substitui inteiro (o painel manda a lista completa).
+  if (gameCatalog !== undefined) { fields.push(`game_catalog = $${i++}::jsonb`); values.push(JSON.stringify(gameCatalog)); }
   if (fields.length === 0) return getAppSettings();
 
   const { rows } = await pool.query(

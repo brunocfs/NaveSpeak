@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import {
+  formatMessageFullDate,
+  formatMessageTimestamp,
+  isSameDay,
+} from "../utils/messageTime.js";
+import DateSeparator from "./DateSeparator.jsx";
+import MessageActions, {
+  isWithinEditWindow,
+  markDeleted,
+} from "./MessageActions.jsx";
 import { Phone, PhoneOff, ArrowDown, BadgeCheck } from "lucide-react";
 import { useAuth } from "../context/AuthContext.jsx";
 import { useMediaSession } from "../context/MediaSessionContext.jsx";
@@ -16,6 +26,8 @@ import MessageContent from "./MessageContent.jsx";
 import AttachmentDropZone from "./AttachmentDropZone.jsx";
 import TypingIndicator from "./TypingIndicator.jsx";
 import StatusDot from "./StatusDot.jsx";
+import ActivityLine from "./ActivityLine.jsx";
+import { usePresence } from "../context/PresenceContext.jsx";
 import Avatar from "./Avatar.jsx";
 import StyledUsername from "./StyledUsername.jsx";
 
@@ -48,6 +60,7 @@ export default function DmPanel({ friend }) {
   const [error, setError] = useState(null);
   const [callBusy, setCallBusy] = useState(false);
   const [status, setStatus] = useState(friend.status ?? "offline");
+  const { activities } = usePresence();
   // Conversa 1:1 - só existe "o amigo está digitando ou não" (sem lista).
   const [peerTyping, setPeerTyping] = useState(false);
   const peerTypingTimeoutRef = useRef(null);
@@ -142,13 +155,6 @@ export default function DmPanel({ friend }) {
     }
   }
 
-  function formatMessageTime(value) {
-    return new Date(value).toLocaleTimeString("pt-BR", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  }
-
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -201,9 +207,53 @@ export default function DmPanel({ friend }) {
       setMessages((prev) => [...prev, message]);
     }
 
+    function belongs(m) {
+      return m.sender_id === friend.id || m.recipient_id === friend.id;
+    }
+
+    function handleUpdated(message) {
+      if (!belongs(message)) return;
+      setMessages((prev) => prev.map((m) => (m.id === message.id ? message : m)));
+    }
+
+    function handleDeleted({ id, sender_id, recipient_id }) {
+      if (!belongs({ sender_id, recipient_id })) return;
+      setMessages((prev) => prev.map((m) => (m.id === id ? markDeleted(m) : m)));
+    }
+
     socket.on("dm:message", handleIncoming);
-    return () => socket.off("dm:message", handleIncoming);
+    socket.on("dm:messageUpdated", handleUpdated);
+    socket.on("dm:messageDeleted", handleDeleted);
+    return () => {
+      socket.off("dm:message", handleIncoming);
+      socket.off("dm:messageUpdated", handleUpdated);
+      socket.off("dm:messageDeleted", handleDeleted);
+    };
   }, [friend.id]);
+
+  function emitWithAck(event, payload) {
+    return new Promise((resolve) => {
+      getSocket().emit(event, payload, (response) => {
+        resolve(response ?? { error: "Sem resposta do servidor." });
+      });
+    });
+  }
+
+  async function handleEdit(message, content) {
+    const res = await emitWithAck("dm:edit", { messageId: message.id, content });
+    if (res.ok && res.message) {
+      setMessages((prev) => prev.map((m) => (m.id === message.id ? res.message : m)));
+    }
+    return res;
+  }
+
+  async function handleDelete(message) {
+    const res = await emitWithAck("dm:delete", { messageId: message.id });
+    if (res.ok) {
+      setMessages((prev) => prev.map((m) => (m.id === message.id ? markDeleted(m) : m)));
+    }
+    return res;
+  }
 
   // Recebe "o amigo está digitando" - já chega só pra room pessoal deste
   // usuário (ver dm.handler.js), então nunca precisa filtrar eco da própria
@@ -307,7 +357,10 @@ export default function DmPanel({ friend }) {
               className="absolute -right-0.5 -bottom-0.5 ring-2 ring-white dark:ring-slate-900"
             />
           </span>
-          <StyledUsername username={friend.username} style={friend.nameStyle} className="truncate" />
+          <span className="flex min-w-0 flex-col">
+            <StyledUsername username={friend.username} style={friend.nameStyle} className="truncate" />
+            {status !== "offline" && <ActivityLine activity={activities[friend.id]} className="font-normal" />}
+          </span>
           {friend.isSystem && (
             <BadgeCheck
               className="size-4 shrink-0 text-sky-500"
@@ -404,8 +457,13 @@ export default function DmPanel({ friend }) {
             Nenhuma mensagem ainda. Diga oi para {friend.username}!
           </p>
         )}
-        {messages.map((message) => (
-          <div key={message.id} className="flex items-start gap-3">
+        {messages.map((message, index) => (
+          <Fragment key={message.id}>
+          {(index === 0 ||
+            !isSameDay(messages[index - 1].created_at, message.created_at)) && (
+            <DateSeparator date={message.created_at} />
+          )}
+          <div className="group relative flex items-start gap-3">
             <Avatar
               avatarPath={message.senderAvatarPath}
               username={message.sender_username}
@@ -423,17 +481,36 @@ export default function DmPanel({ friend }) {
                       : "text-slate-900 dark:text-white"
                   }`}
                 />
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  {formatMessageTime(message.created_at)}
+                <span
+                  title={formatMessageFullDate(message.created_at)}
+                  className="text-xs text-slate-500 dark:text-slate-400"
+                >
+                  {formatMessageTimestamp(message.created_at)}
                 </span>
               </div>
-              <MessageContent
+              <MessageActions
                 content={message.content}
-                attachments={message.attachments}
-                mentionableUsernames={mentionableUsernames}
-              />
+                hasAttachments={message.attachments?.length > 0}
+                deleted={Boolean(message.deleted_at)}
+                editedAt={message.edited_at}
+                canEdit={
+                  message.sender_id === user?.id &&
+                  !friend.isSystem &&
+                  isWithinEditWindow(message.created_at)
+                }
+                canDelete={message.sender_id === user?.id && !friend.isSystem}
+                onEdit={(content) => handleEdit(message, content)}
+                onDelete={() => handleDelete(message)}
+              >
+                <MessageContent
+                  content={message.content}
+                  attachments={message.attachments}
+                  mentionableUsernames={mentionableUsernames}
+                />
+              </MessageActions>
             </div>
           </div>
+          </Fragment>
         ))}
         <div ref={bottomRef} />
       </div>

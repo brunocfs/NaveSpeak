@@ -11,6 +11,8 @@ import { useToast } from "../context/ToastContext.jsx";
 import Avatar from "./Avatar.jsx";
 import StyledUsername from "./StyledUsername.jsx";
 import TurboBadge from "./TurboBadge.jsx";
+import ActivityLine from "./ActivityLine.jsx";
+import { usePresence } from "../context/PresenceContext.jsx";
 
 const POPUP_WIDTH = 320; // w-80
 
@@ -58,6 +60,7 @@ export default function UserProfilePreview({
 }) {
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const { activities } = usePresence();
   const ref = useRef(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -253,6 +256,8 @@ export default function UserProfilePreview({
             </span>
             {renderFriendAction()}
           </div>
+
+          <ActivityLine activity={activities[userId]} withElapsed />
 
           {(accountSince || serverSince) && (
             <div>

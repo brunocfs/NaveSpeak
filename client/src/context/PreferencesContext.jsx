@@ -176,6 +176,15 @@ const DEFAULT_PREFERENCES = {
   // Canal de voz do atalho "Entrar no canal predefinido":
   // { roomId, roomName, channelId, channelName } ou null.
   shortcutChannel: null,
+  // Aba Privacidade, ver PresenceContext.jsx:
+  // - detectGames: o Electron procura jogo aberto (base do share rápido e do
+  //   "Jogando"); desligado, nada é detectado.
+  // - showActivity: outros veem o jogo. Desligado, só você vê (acima do ping).
+  // - showActivityTime: tempo de sessão. Desligado, o início não vai pro
+  //   servidor e você também não vê o tempo de ninguém.
+  detectGames: true,
+  showActivity: true,
+  showActivityTime: true,
 };
 
 // Modos do supressor de ruído (ver noiseSuppressionMode acima) - usado em
@@ -300,6 +309,13 @@ export function PreferencesProvider({ children }) {
       callVolume: preferences.callVolume,
       shortcuts: preferences.shortcuts,
       shortcutChannel: preferences.shortcutChannel,
+      detectGames: preferences.detectGames,
+      setDetectGames: (detectGames) => setPreferences((prev) => ({ ...prev, detectGames })),
+      showActivity: preferences.showActivity,
+      setShowActivity: (showActivity) => setPreferences((prev) => ({ ...prev, showActivity })),
+      showActivityTime: preferences.showActivityTime,
+      setShowActivityTime: (showActivityTime) =>
+        setPreferences((prev) => ({ ...prev, showActivityTime })),
       setShortcut: (id, combo) =>
         setPreferences((prev) => {
           const next = { ...prev.shortcuts };

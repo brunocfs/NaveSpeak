@@ -378,11 +378,11 @@ export default function DmSidebar({
           defaultWithAudio={
             screenPickerMode === "switch" ? media.screenAudioEnabled : false
           }
-          onSelect={(sourceId, withAudio, quality) => {
+          onSelect={(sourceId, withAudio, quality, sourceName) => {
             setScreenPickerSources(null);
             if (screenPickerMode === "switch")
-              media.switchScreenSource(sourceId, { withAudio, quality });
-            else media.shareScreen(sourceId, { withAudio, quality });
+              media.switchScreenSource(sourceId, { withAudio, quality, sourceName });
+            else media.shareScreen(sourceId, { withAudio, quality, sourceName });
           }}
           onCancel={() => setScreenPickerSources(null)}
         />

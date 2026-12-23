@@ -1,6 +1,6 @@
 // Bitmask de permissoes de servidor - compartilhado entre rotas HTTP
 // (middleware/permissions.js) e sockets (mediasoup.handler.js, chat.handler.js).
-// Cabe folgado num INTEGER do Postgres (32 bits), so usamos 11 flags.
+// Cabe folgado num INTEGER do Postgres (32 bits), so usamos 12 flags.
 export const PERMISSIONS = {
   ADMINISTRATOR: 1 << 0, // Administração total - implica todas as outras
   MOVE_MEMBERS: 1 << 1, // Mover usuários entre canais de voz
@@ -13,6 +13,7 @@ export const PERMISSIONS = {
   MANAGE_SERVER: 1 << 8, // Alterar nome/imagem do servidor e configurações gerais
   USE_SOUNDBOARD: 1 << 9, // Tocar efeitos sonoros do servidor num canal de voz
   MANAGE_NICKNAMES: 1 << 10, // Alterar o apelido de outros membros (o próprio é sempre livre)
+  MANAGE_MESSAGES: 1 << 11, // Apagar mensagens de outros membros (editar é só do autor)
 };
 
 export const ALL_PERMISSIONS = Object.values(PERMISSIONS).reduce((acc, bit) => acc | bit, 0);
@@ -91,4 +92,24 @@ const VOICE_MOD_FLAGS =
 export function isVoiceModerator({ room, user, bitmask }) {
   if (user?.isAdmin || isServerOwner(room, user)) return true;
   return (Number(bitmask) & (PERMISSIONS.ADMINISTRATOR | VOICE_MOD_FLAGS)) !== 0;
+}
+
+// Editar/apagar mensagem. Edição: só o autor, até 1h. Apagar: autor, ou
+// (mensagem de servidor) dono/ADMINISTRATOR/MANAGE_MESSAGES; sem limite.
+// DM: passe `moderation: false` - só o autor. Admin da plataforma NÃO herda.
+// `message`: { authorId (public_id), isSystem, deletedAt, ageMs }.
+export const EDIT_WINDOW_MS = 60 * 60 * 1000;
+
+export function canModifyMessage({ action, message, user, room, bitmask, moderation = true }) {
+  if (message.deletedAt) return { ok: false, error: 'Mensagem já apagada.' };
+  if (message.isSystem) return { ok: false, error: 'Mensagem do sistema não pode ser alterada.' };
+  const isAuthor = message.authorId === user.id;
+  if (action === 'edit') {
+    if (!isAuthor) return { ok: false, error: 'Sem permissão.' };
+    if (message.ageMs > EDIT_WINDOW_MS) return { ok: false, error: 'Tempo para editar expirou.' };
+    return { ok: true };
+  }
+  if (isAuthor) return { ok: true };
+  if (moderation && checkPermission({ room, user, bitmask, flag: PERMISSIONS.MANAGE_MESSAGES })) return { ok: true };
+  return { ok: false, error: 'Sem permissão.' };
 }

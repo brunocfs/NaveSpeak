@@ -7,6 +7,7 @@ import UserProfilePreview, {
 } from "./UserProfilePreview.jsx";
 import Avatar from "./Avatar.jsx";
 import StyledUsername from "./StyledUsername.jsx";
+import LiveBadge from "./LiveBadge.jsx";
 import {
   sendFriendRequest,
   isMyFriend,
@@ -14,6 +15,7 @@ import {
   removeFriend,
 } from "../api/friends.js";
 import { useToast } from "../context/ToastContext.jsx";
+import { usePresence } from "../context/PresenceContext.jsx";
 import {
   MicOff,
   Pin,
@@ -82,6 +84,8 @@ export default function VoiceRosterEntry({
   soundboardActive = false,
   cameraOn,
   sharingScreen,
+  // A tela compartilhada é a janela do jogo - só aí o nome dele aparece.
+  sharingGame = false,
   moderation,
   volumeControl,
   localControls,
@@ -95,6 +99,10 @@ export default function VoiceRosterEntry({
   const { t } = useTranslation();
   const navigate = useNavigate();
   const speaking = useSpeaking(micStream);
+  // Na própria linha, a atividade detectada localmente (o presence:sync só
+  // manda a dos outros).
+  const { activities, myActivity } = usePresence();
+  const activity = isSelf ? myActivity : activities[userId];
   const hasMenu = Boolean(
     moderation || volumeControl || localControls || onEditNickname,
   );
@@ -213,9 +221,12 @@ export default function VoiceRosterEntry({
       onDragStart={moderation?.canMove ? moderation.onDragStart : undefined}
       onContextMenu={handleContextMenu}
       onClick={handleUserProfilePreview}
-      className=" cursor-pointer flex justify-between rounded-xl items-center gap-1 px-3 py-1 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+      className="cursor-pointer grid grid-cols-[minmax(0,1fr)_auto] rounded-xl items-center gap-x-1 px-3 py-1 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
     >
-      <div className="flex min-w-0 items-center gap-1" style={ringColor ? { "--speak-ring": ringColor } : undefined}>
+      <div
+        className="flex min-w-0 p-1 ml-3 items-center gap-1"
+        style={ringColor ? { "--speak-ring": ringColor } : undefined}
+      >
         <Avatar
           avatarPath={avatarPath}
           username={displayName}
@@ -232,9 +243,14 @@ export default function VoiceRosterEntry({
           }
           className="ml-1 truncate"
         />
-        {ghost && <Ghost className="ml-1 size-3.5 shrink-0 text-slate-400" title={t("voice.ghostMember")} aria-label={t("voice.ghostMember")} />}
+        {ghost && (
+          <Ghost
+            className="ml-1 size-3.5 shrink-0 text-slate-400"
+            title={t("voice.ghostMember")}
+            aria-label={t("voice.ghostMember")}
+          />
+        )}
       </div>
-
       <div className="flex shrink-0 gap-1 items-center">
         {micMuted ? (
           <MicOff className="size-3.5 shrink-0 text-red-400"></MicOff>
@@ -262,7 +278,10 @@ export default function VoiceRosterEntry({
           localControls ? (
             <button
               type="button"
-              onClick={localControls.onToggleCameraHidden}
+              onClick={(e) => {
+                e.stopPropagation(); // senão o <li> abre o perfil
+                localControls.onToggleCameraHidden();
+              }}
               title={
                 localControls.cameraHidden
                   ? "Webcam ocultada por você - clique para mostrar"
@@ -287,7 +306,10 @@ export default function VoiceRosterEntry({
           localControls ? (
             <button
               type="button"
-              onClick={localControls.onToggleScreenHidden}
+              onClick={(e) => {
+                e.stopPropagation(); // senão o <li> abre o perfil
+                localControls.onToggleScreenHidden();
+              }}
               title={
                 localControls.screenHidden
                   ? "Tela ocultada por você - clique para mostrar"
@@ -314,6 +336,7 @@ export default function VoiceRosterEntry({
           )
         ) : null}
       </div>
+
       {profilePreviewPos && (
         <UserProfilePreview
           pos={profilePreviewPos}
@@ -325,7 +348,6 @@ export default function VoiceRosterEntry({
           member={member}
         />
       )}
-
       {hasMenu &&
         menuPos &&
         createPortal(
@@ -521,6 +543,25 @@ export default function VoiceRosterEntry({
           </div>,
           document.body,
         )}
+      {/* Segunda linha do grid, recuada pra alinhar com o nome (não com o
+            avatar). Esmaecida quando você ocultou esta tela, igual ao ícone. */}
+      {sharingScreen && (
+        <div
+          className={`col-span-2 mb-1 ml-12 flex min-w-0 items-center gap-1.5 transition ${
+            localControls?.screenHidden ? "opacity-50 grayscale" : ""
+          }`}
+        >
+          <LiveBadge />
+          {sharingGame && activity?.name && (
+            <span
+              className="truncate text-xs text-slate-500 dark:text-slate-400"
+              title={activity.name}
+            >
+              {activity.name}
+            </span>
+          )}
+        </div>
+      )}
     </li>
   );
 }

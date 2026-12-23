@@ -11,6 +11,7 @@ import { useAuth } from "./AuthContext.jsx";
 import { getSocket } from "../api/socket.js";
 import { updateStatus as updateStatusRequest } from "../api/profile.js";
 import { isElectron } from "../api/media.js";
+import { usePreferences } from "./PreferencesContext.jsx";
 
 const PresenceContext = createContext(null);
 
@@ -78,6 +79,88 @@ export function PresenceProvider({ children }) {
     getSocket().emit("presence:idle", { idle: isIdle });
   }, [isIdle, user]);
 
+  // ---- "Jogando agora" -------------------------------------------------
+  // O Electron detecta o jogo pelo .exe (electron/winSources.js) usando o
+  // catálogo que vem do servidor; a versão web nunca tem atividade própria,
+  // só enxerga a dos outros. `activities` = { userId: { name, startedAt } }
+  // de amigos/co-membros, carregado pelo presence:sync e mantido pelo
+  // presence:status (que já chega pra essa mesma audiência).
+  const { detectGames, showActivity, showActivityTime } = usePreferences();
+  const [catalog, setCatalog] = useState(null);
+  const [myActivity, setMyActivity] = useState(null);
+  const [activities, setActivities] = useState({});
+
+  useEffect(() => {
+    if (!user) return;
+    const socket = getSocket();
+    function sync() {
+      socket.emit("presence:sync", (res) => {
+        if (!res || res.error) return;
+        setCatalog(res.catalog ?? null);
+        setActivities(res.activities ?? {});
+      });
+    }
+    function handleStatus({ userId, activity }) {
+      setActivities((prev) => {
+        if (!activity) {
+          if (!(userId in prev)) return prev;
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        }
+        return { ...prev, [userId]: activity };
+      });
+    }
+    function handleCatalog({ catalog: next }) {
+      setCatalog(next ?? null);
+    }
+    if (socket.connected) sync();
+    socket.on("connect", sync);
+    socket.on("presence:status", handleStatus);
+    socket.on("games:catalogChanged", handleCatalog);
+    return () => {
+      socket.off("connect", sync);
+      socket.off("presence:status", handleStatus);
+      socket.off("games:catalogChanged", handleCatalog);
+    };
+  }, [user?.id]);
+
+  // "Identificar jogos" desligado = catálogo null pro Electron, que para de
+  // procurar. "Mostrar o que estou jogando" NÃO entra aqui: a detecção segue
+  // pro share rápido acima do ping, só deixa de ir pro servidor.
+  useEffect(() => {
+    const bridge = window.naveSpeak?.activity;
+    if (!bridge) return;
+    const unsubscribe = bridge.onChanged(setMyActivity);
+    bridge
+      .setCatalog(detectGames && catalog ? catalog : null)
+      .then((current) => setMyActivity(current ?? null))
+      .catch(() => setMyActivity(null));
+    return unsubscribe;
+  }, [catalog, detectGames]);
+
+  // Só nome (e início, se o tempo de sessão estiver ligado) vão pro servidor;
+  // exe/janela ficam locais. Reenvia a cada reconexão: a atividade some do
+  // Redis quando o último socket cai.
+  const canShare = detectGames && showActivity;
+  const activityName = canShare ? (myActivity?.name ?? null) : null;
+  const activityStartedAt = canShare && showActivityTime ? (myActivity?.startedAt ?? null) : null;
+  useEffect(() => {
+    if (!user || !window.naveSpeak?.activity) return;
+    const socket = getSocket();
+    function send() {
+      socket.emit(
+        "presence:activity",
+        activityName
+          ? { name: activityName, ...(activityStartedAt ? { startedAt: activityStartedAt } : {}) }
+          : null,
+      );
+    }
+    if (socket.connected) send();
+    socket.on("connect", send);
+    return () => socket.off("connect", send);
+  }, [user?.id, activityName, activityStartedAt]);
+
   // Troca manual pelo seletor (StatusSelector.jsx) - persiste no servidor e
   // já atualiza o `user` local (AuthContext) pra UI refletir na hora, sem
   // esperar o próprio broadcast voltar.
@@ -97,9 +180,20 @@ export function PresenceProvider({ children }) {
   // esperar o round-trip do socket.
   const effectiveStatus = preference === "online" && isIdle ? "away" : preference;
 
+  // myActivity (acima do ping) depende só de "Identificar jogos" - o Electron
+  // já para, mas o estado local pode estar um tick atrasado.
+  const ownActivity = detectGames ? myActivity : null;
   const value = useMemo(
-    () => ({ status: preference, effectiveStatus, isIdle, setStatus }),
-    [preference, effectiveStatus, isIdle, setStatus],
+    () => ({
+      status: preference,
+      effectiveStatus,
+      isIdle,
+      setStatus,
+      myActivity: ownActivity,
+      activities,
+      catalog,
+    }),
+    [preference, effectiveStatus, isIdle, setStatus, ownActivity, activities, catalog],
   );
 
   return <PresenceContext.Provider value={value}>{children}</PresenceContext.Provider>;

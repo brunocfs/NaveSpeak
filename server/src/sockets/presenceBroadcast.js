@@ -1,6 +1,6 @@
 import { listRoomsForUser } from '../db/rooms.repo.js';
 import { listFriendPublicIds } from '../db/friends.repo.js';
-import { getPublicStatus } from './onlineStore.js';
+import { getPublicStatus, getPublicActivity } from './onlineStore.js';
 
 // Único ponto que decide QUEM recebe a mudança de status de um usuário -
 // reaproveitado tanto pelos handlers de socket (conexão, desconexão,
@@ -16,7 +16,9 @@ export async function broadcastUserStatus(io, user) {
   if (!io) return;
 
   const status = await getPublicStatus(user.id);
-  const payload = { userId: user.id, username: user.username, status };
+  // activity = jogo atual ("Jogando agora"); null pra invisível/offline.
+  const activity = status === 'offline' ? null : await getPublicActivity(user.id);
+  const payload = { userId: user.id, username: user.username, status, activity };
 
   const rooms = await listRoomsForUser(user.internalId);
   const roomIds = rooms.map((r) => r.id);

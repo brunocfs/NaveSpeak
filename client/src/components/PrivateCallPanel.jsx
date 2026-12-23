@@ -228,10 +228,10 @@ export default function PrivateCallPanel({
           sources={pickerSources}
           title={pickerMode === "switch" ? t("screenPicker.titleSwitch") : t("screenPicker.title")}
           defaultWithAudio={pickerMode === "switch" ? media.screenAudioEnabled : false}
-          onSelect={(sourceId, withAudio, quality) => {
+          onSelect={(sourceId, withAudio, quality, sourceName) => {
             setPickerSources(null);
-            if (pickerMode === "switch") media.switchScreenSource(sourceId, { withAudio, quality });
-            else media.shareScreen(sourceId, { withAudio, quality });
+            if (pickerMode === "switch") media.switchScreenSource(sourceId, { withAudio, quality, sourceName });
+            else media.shareScreen(sourceId, { withAudio, quality, sourceName });
           }}
           onCancel={() => setPickerSources(null)}
         />

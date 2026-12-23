@@ -1,11 +1,12 @@
 import { isRoomMember, findRoomById } from "../db/rooms.repo.js";
 import { findChannelById } from "../db/channels.repo.js";
-import { createMessage } from "../db/messages.repo.js";
+import { createMessage, findMessageForModeration, updateMessageContent, softDeleteMessage, messageHasAttachments } from "../db/messages.repo.js";
 import { redis } from "../config/redis.js";
 import { listRoleIdsForUser, getUserPermissionBitmask } from "../db/roles.repo.js";
-import { canAccessChannel } from "../utils/permissions.js";
+import { canAccessChannel, canModifyMessage } from "../utils/permissions.js";
 import {
   channelIdParamSchema,
+  messageIdSchema,
   messageContentSchema,
   attachmentsArraySchema,
 } from "../validation/schemas.js";
@@ -182,6 +183,85 @@ export function registerChatHandlers(io, socket) {
     } catch (err) {
       logError("chat_message_send_failed", err, { channel_id: channelId, room_id: channel.server_id }, "Chat message could not be sent");
       return ack({ error: "Não foi possível enviar a mensagem." });
+    }
+  });
+
+  // Carrega mensagem + canal e revalida membro/view/permissão (nunca confia
+  // no autor do payload). Devolve { error } ou { msg, channel }.
+  async function authorizeModify(action, rawId) {
+    const idResult = messageIdSchema.safeParse(rawId);
+    if (!idResult.success) return { error: "ID de mensagem inválido." };
+    const msg = await findMessageForModeration(idResult.data);
+    if (!msg) return { error: "Mensagem não encontrada." };
+    const channel = await findChannelById(msg.channel_id);
+    if (!channel || channel.type !== "text") return { error: "Mensagem não encontrada." };
+    if (!(await isRoomMember(channel.server_id, user.internalId))) return { error: "Você não é membro desse servidor." };
+    if (!(await canUserAccessChannel(channel, user, "view"))) return { error: "Sem permissão." };
+    const [room, bitmask] = await Promise.all([
+      findRoomById(channel.server_id),
+      getUserPermissionBitmask(channel.server_id, user.internalId),
+    ]);
+    const check = canModifyMessage({ action, message: msg, user, room, bitmask });
+    if (!check.ok) return { error: check.error };
+    return { msg, channel };
+  }
+
+  socket.on("chat:edit", async (payload, callback) => {
+    const ack = typeof callback === "function" ? callback : () => {};
+    if (await isRateLimited(socket)) {
+      logSocketRateLimited("chat_message");
+      return ack({ error: "Você está enviando mensagens rápido demais. Aguarde um pouco." });
+    }
+    const contentResult = messageContentSchema.safeParse(typeof payload?.content === "string" ? payload.content : "");
+    // Texto vazio só vale em mensagem com anexo (cobre msg só-anexo); validado abaixo.
+    const rawEmpty = typeof payload?.content === "string" && payload.content.trim() === "";
+    if (!contentResult.success && !rawEmpty) {
+      return ack({ error: contentResult.error.issues[0]?.message ?? "Mensagem inválida." });
+    }
+    const content = rawEmpty ? "" : contentResult.data;
+    if (content.length > TURBO_LIMITS.messageMaxChars) {
+      const tooLong = messageTooLong(content, (await getTurboState(user.internalId))?.limits ?? TURBO_LIMITS);
+      if (tooLong) return ack(tooLong);
+    }
+    try {
+      const auth = await authorizeModify("edit", payload?.messageId);
+      if (auth.error) return ack({ error: auth.error });
+      if (!content && !(await messageHasAttachments(auth.msg.id))) return ack({ error: "Mensagem vazia." });
+      const message = await updateMessageContent(auth.msg.id, content);
+      if (!message) return ack({ error: "Mensagem já apagada." });
+      const recipients = await messageRecipients(io, auth.channel);
+      if (recipients.length) io.to(recipients).emit("chat:messageUpdated", { ...message, serverId: auth.channel.server_id });
+      return ack({ ok: true, message });
+    } catch (err) {
+      logError("chat_message_edit_failed", err, { message_id: String(payload?.messageId) }, "Chat message could not be edited");
+      return ack({ error: "Não foi possível editar a mensagem." });
+    }
+  });
+
+  socket.on("chat:delete", async (payload, callback) => {
+    const ack = typeof callback === "function" ? callback : () => {};
+    if (await isRateLimited(socket)) {
+      logSocketRateLimited("chat_message");
+      return ack({ error: "Você está enviando mensagens rápido demais. Aguarde um pouco." });
+    }
+    try {
+      const auth = await authorizeModify("delete", payload?.messageId);
+      if (auth.error) return ack({ error: auth.error });
+      const res = await softDeleteMessage(auth.msg.id, user.internalId);
+      if (!res) return ack({ error: "Mensagem já apagada." });
+      const recipients = await messageRecipients(io, auth.channel);
+      if (recipients.length) {
+        io.to(recipients).emit("chat:messageDeleted", {
+          id: auth.msg.id,
+          channel_id: auth.channel.id,
+          serverId: auth.channel.server_id,
+          deleted_by_moderator: res.byModerator,
+        });
+      }
+      return ack({ ok: true });
+    } catch (err) {
+      logError("chat_message_delete_failed", err, { message_id: String(payload?.messageId) }, "Chat message could not be deleted");
+      return ack({ error: "Não foi possível apagar a mensagem." });
     }
   });
 }

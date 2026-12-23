@@ -228,3 +228,28 @@ redis.defineCommand('presenceRemove', {
     return becameOffline and 1 or 0
   `,
 });
+
+// Mescla um patch no estado de mídia de um participante (voicePresence.js) sem
+// que escritas concorrentes (mute, parar a tela...) percam mudanças.
+// KEYS[1] = voice:channel:{channelId}:media
+// ARGV[1] = userId, ARGV[2] = JSON do estado padrão, ARGV[3] = JSON do patch
+// Retorna o JSON do novo estado.
+redis.defineCommand('mergeVoiceMedia', {
+  numberOfKeys: 1,
+  lua: `
+    local state = cjson.decode(ARGV[2])
+    local raw = redis.call('HGET', KEYS[1], ARGV[1])
+    if raw then
+      local ok, current = pcall(cjson.decode, raw)
+      if ok and type(current) == 'table' then
+        for k, v in pairs(current) do state[k] = v end
+      end
+    end
+    for k, v in pairs(cjson.decode(ARGV[3])) do state[k] = v end
+    -- Sem tela não há jogo: ponto único que cobre parar, moderação e reproduce expirado.
+    if not state.sharingScreen then state.sharingGame = false end
+    local encoded = cjson.encode(state)
+    redis.call('HSET', KEYS[1], ARGV[1], encoded)
+    return encoded
+  `,
+});

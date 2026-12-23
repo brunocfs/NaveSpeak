@@ -495,7 +495,40 @@
     }
   },
   "voice": {
+    "live": "Live",
     "ghostActive": "You are in ghost mode",
     "ghostMember": "Ghost (only moderators see this)"
+  },
+  "screenShareStatus": {
+    "monitor": "Entire screen",
+    "window": "Window",
+    "browser": "Browser tab",
+    "generic": "Sharing screen",
+    "audioOn": "With audio",
+    "audioOff": "No audio"
+  },
+  "activity": {
+    "playing": "Playing",
+    "playingFor": "for {{time}}",
+    "quickShare": "Stream {{name}}",
+    "showLabel": "Show what I'm playing",
+    "showHint": "Other users see the open game next to your name. When off, only you see it (above the ping, for quick screen sharing).",
+    "detectLabel": "Allow NaveSpeak to detect running games",
+    "detectHint": "This feature lets NaveSpeak detect games that may be running, to make screen sharing easier and to allow showing what I'm playing.",
+    "timeLabel": "Show play time",
+    "timeHint": "Shows how long each person has been playing. When off, nobody sees your play time and you don't see anyone else's.",
+    "admin": {
+      "title": "Games",
+      "help": "\"Playing now\" catalog: the app detects the game by its executable name. Applies to all users.",
+      "exe": "Executable",
+      "name": "Display name",
+      "add": "Add",
+      "remove": "Remove",
+      "search": "Search game or executable",
+      "loadError": "Could not load the catalog.",
+      "saveError": "Could not save the catalog.",
+      "invalidExe": "Use only the file name, ending in .exe (e.g. game.exe).",
+      "count": "{{count}} executables"
+    }
   }
 }

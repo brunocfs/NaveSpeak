@@ -11,12 +11,13 @@ import { publicNameStyleSql } from './users.repo.js';
 const ATTACHMENTS_AGG = `
   COALESCE(
     (SELECT json_agg(json_build_object('path', pma.path, 'name', pma.name, 'size', pma.size, 'mime', pma.mime) ORDER BY pma.position)
-     FROM private_message_attachments pma WHERE pma.private_message_id = pm.id),
+     FROM private_message_attachments pma WHERE pma.private_message_id = pm.id AND pm.deleted_at IS NULL),
     '[]'
   ) AS attachments`;
 
 const CONVERSATION_ROW = `
-  SELECT pm.id, pm.content, pm.created_at,
+  SELECT pm.id, CASE WHEN pm.deleted_at IS NULL THEN pm.content ELSE '' END AS content, pm.created_at,
+         pm.edited_at, pm.deleted_at, false AS deleted_by_moderator,
          su.public_id AS sender_id, su.username AS sender_username, su.avatar_path AS "senderAvatarPath",
          su.is_system AS "senderIsSystem",
          ${publicNameStyleSql('su')} AS "senderNameStyle",
@@ -43,6 +44,44 @@ export async function createPrivateMessage({ senderId, recipientId, content, att
 
   const { rows } = await pool.query(`${CONVERSATION_ROW} WHERE pm.id = $1`, [messageId]);
   return rows[0];
+}
+
+// Dados crus pra autorizar editar/apagar DM (ids publicos dos dois lados).
+export async function findPrivateMessageForModeration(messageId) {
+  const { rows } = await pool.query(
+    `SELECT pm.id, pm.deleted_at AS "deletedAt", su.public_id AS "authorId", ru.public_id AS "recipientPublicId",
+            su.is_system AS "isSystem",
+            (EXTRACT(EPOCH FROM (now() - pm.created_at)) * 1000)::float8 AS "ageMs"
+     FROM private_messages pm
+     INNER JOIN users su ON su.id = pm.sender_id
+     INNER JOIN users ru ON ru.id = pm.recipient_id
+     WHERE pm.id = $1`,
+    [messageId]
+  );
+  return rows[0] ?? null;
+}
+
+export async function privateMessageHasAttachments(messageId) {
+  const { rowCount } = await pool.query('SELECT 1 FROM private_message_attachments WHERE private_message_id = $1 LIMIT 1', [messageId]);
+  return rowCount > 0;
+}
+
+export async function updatePrivateMessageContent(messageId, content) {
+  const { rowCount } = await pool.query(
+    'UPDATE private_messages SET content = $2, edited_at = now() WHERE id = $1 AND deleted_at IS NULL',
+    [messageId, content]
+  );
+  if (!rowCount) return null;
+  const { rows } = await pool.query(`${CONVERSATION_ROW} WHERE pm.id = $1`, [messageId]);
+  return rows[0];
+}
+
+export async function softDeletePrivateMessage(messageId, deletedBy) {
+  const { rowCount } = await pool.query(
+    'UPDATE private_messages SET deleted_at = now(), deleted_by = $2 WHERE id = $1 AND deleted_at IS NULL',
+    [messageId, deletedBy]
+  );
+  return rowCount > 0;
 }
 
 export async function listConversation(userId, peerId, { limit = 50, beforeId = null } = {}) {
@@ -205,6 +244,7 @@ export async function getUnreadCounts(userId) {
      INNER JOIN users su ON su.id = pm.sender_id
      LEFT JOIN conversation_clears cr ON cr.user_id = pm.recipient_id AND cr.peer_id = pm.sender_id
      WHERE pm.recipient_id = $1
+       AND pm.deleted_at IS NULL
        AND pm.id > COALESCE(cr.last_read_message_id, 0)
      GROUP BY su.public_id`,
     [userId]

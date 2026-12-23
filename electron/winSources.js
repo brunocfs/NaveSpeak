@@ -17,6 +17,7 @@ function load() {
     const koffi = require("koffi");
     const user32 = koffi.load("user32.dll");
     const dwmapi = koffi.load("dwmapi.dll");
+    const kernel32 = koffi.load("kernel32.dll");
 
     const DISPLAY_DEVICEW = koffi.struct("NS_DISPLAY_DEVICEW", {
       cb: "uint32",
@@ -75,6 +76,14 @@ function load() {
       // responder - com o app travado, congelava o processo main inteiro.
       ShowWindowAsync: user32.func("bool __stdcall ShowWindowAsync(intptr_t hwnd, int cmd)"),
       IsHungAppWindow: user32.func("bool __stdcall IsHungAppWindow(intptr_t hwnd)"),
+      GetWindowThreadProcessId: user32.func(
+        "uint32 __stdcall GetWindowThreadProcessId(intptr_t hwnd, _Out_ uint32_t *pid)",
+      ),
+      OpenProcess: kernel32.func("intptr_t __stdcall OpenProcess(uint32 access, bool inherit, uint32 pid)"),
+      QueryFullProcessImageNameW: kernel32.func(
+        "bool __stdcall QueryFullProcessImageNameW(intptr_t h, uint32 flags, _Out_ char16_t *buf, _Inout_ uint32_t *size)",
+      ),
+      CloseHandle: kernel32.func("bool __stdcall CloseHandle(intptr_t h)"),
       DwmGetWindowAttribute: dwmapi.func(
         "int32 __stdcall DwmGetWindowAttribute(intptr_t hwnd, uint32 attr, _Out_ uint32_t *value, uint32 size)",
       ),
@@ -163,4 +172,62 @@ function restoreIfMinimized(sourceId) {
   if (hwnd && a.IsIconic(hwnd)) a.ShowWindowAsync(hwnd, SW_RESTORE);
 }
 
-module.exports = { listScreens, listMinimizedWindows, restoreIfMinimized };
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+// Nome do .exe (minúsculo) dono do processo, ou null sem permissão (processo
+// elevado/protegido - anticheat costuma negar, e aí o jogo só não é detectado).
+function processExeName(a, pid) {
+  const h = a.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+  if (!h) return null;
+  try {
+    const buf = Buffer.alloc(1040);
+    const size = [520];
+    if (!a.QueryFullProcessImageNameW(h, 0, buf, size)) return null;
+    const path = buf.toString("utf16le", 0, size[0] * 2);
+    return path.slice(path.lastIndexOf("\\") + 1).toLowerCase();
+  } finally {
+    a.CloseHandle(h);
+  }
+}
+
+// "Jogando agora": primeira janela principal (mesmo filtro de
+// listMinimizedWindows, sem exigir minimizada) cujo .exe está no catálogo
+// `{ "jogo.exe": "Nome" }`. Devolve também o id de captura da janela, que é
+// o que o share rápido usa (mesmo formato do desktopCapturer).
+// A ordem do EnumWindows segue o foco. `sharedSourceId` (opcional, a fonte que
+// o usuário transmite) vence se for a janela de um jogo do catálogo, senão
+// alternar entre dois jogos durante o share trocaria a detecção.
+function findGameWindow(catalog, sharedSourceId) {
+  const a = load();
+  if (!a) return null;
+  const pidExe = new Map();
+  let found = null;
+  const cb = a.koffi.register((hwnd) => {
+    if (!a.IsWindowVisible(hwnd) || a.GetWindow(hwnd, GW_OWNER)) return true;
+    if (a.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return true;
+    const pid = [0];
+    a.GetWindowThreadProcessId(hwnd, pid);
+    if (!pidExe.has(pid[0])) pidExe.set(pid[0], processExeName(a, pid[0]));
+    const exe = pidExe.get(pid[0]);
+    if (!exe || !Object.hasOwn(catalog, exe)) return true;
+    const sourceId = `window:${hwnd}:0`;
+    const isShared = sourceId === sharedSourceId;
+    if (found && !isShared) return true;
+    found = {
+      exe,
+      name: catalog[exe],
+      sourceId,
+      title: windowTitle(a, hwnd) || catalog[exe],
+    };
+    // Para o EnumWindows, a não ser que a janela transmitida ainda possa aparecer.
+    return Boolean(sharedSourceId) && !isShared;
+  }, a.koffi.pointer(a.EnumWindowsProc));
+  try {
+    a.EnumWindows(cb, 0);
+  } finally {
+    a.koffi.unregister(cb);
+  }
+  return found;
+}
+
+module.exports = { listScreens, listMinimizedWindows, restoreIfMinimized, findGameWindow };

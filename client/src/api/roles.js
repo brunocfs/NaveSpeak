@@ -32,6 +32,7 @@ export const PERMISSION_LABELS = {
   MANAGE_SERVER: 'Alterar nome/imagem do servidor',
   USE_SOUNDBOARD: 'Tocar efeitos sonoros do servidor',
   MANAGE_NICKNAMES: 'Alterar apelido dos usuários',
+  MANAGE_MESSAGES: 'Gerenciar mensagens',
 };
 
 export const PERMISSION_KEYS = Object.keys(PERMISSION_LABELS);

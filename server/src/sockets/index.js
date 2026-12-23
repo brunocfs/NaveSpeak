@@ -89,7 +89,8 @@ export function attachSockets(httpServer) {
       const reason =
         err?.name === 'TokenExpiredError' ? 'token_expired' : err?.name === 'JsonWebTokenError' ? 'token_invalid' : 'auth_lookup_failed';
       logSocketAuthFailure(socket, reason);
-      return next(new Error('unauthorized'));
+      // Falha de DB não é token ruim: erro distinto p/ o client não gastar refresh à toa.
+      return next(new Error(reason === 'auth_lookup_failed' ? 'auth_unavailable' : 'unauthorized'));
     }
   });
 

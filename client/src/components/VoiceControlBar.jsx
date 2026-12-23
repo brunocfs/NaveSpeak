@@ -11,7 +11,12 @@ import {
   PhoneOff,
   Volume2,
   SwitchCamera,
+  MonitorPlay,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import ActivityLine from "./ActivityLine.jsx";
+import ScreenShareStatus from "./ScreenShareStatus.jsx";
+import { usePresence } from "../context/PresenceContext.jsx";
 import Avatar from "./Avatar.jsx";
 import StatusDot from "./StatusDot.jsx";
 import ConnectionStatusButton from "./ConnectionStatusButton.jsx";
@@ -51,6 +56,8 @@ export default function VoiceControlBar({
 }) {
   const media = useMediaSession();
   const { user } = useAuth();
+  const { t } = useTranslation();
+  const { myActivity } = usePresence();
   const [openUserStatus, setOpenUserStatus] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const soundboardBtnRef = useRef(null);
@@ -61,7 +68,39 @@ export default function VoiceControlBar({
           do ConnectionStatusButton, que abre pra CIMA (bottom-full) e
           precisa extrapolar essa caixa. */}
       {media.connected && (
-        <div className="flex p-2 shadow-sm bg-slate-50 dark:bg-[#0b0c10f8] min-w-0">
+        <div className="flex flex-col gap-1 p-2 shadow-sm bg-slate-50 dark:bg-[#0b0c10f8] min-w-0">
+          {/* Jogo detectado pelo Electron (PresenceContext) + share rápido da
+              janela dele: pula o ScreenSourcePicker, com áudio e qualidade
+              automática (mesmo padrão "Automático"/jogo do seletor). */}
+          {myActivity && (
+            <div className="flex items-center justify-between gap-2 px-2 min-w-0">
+              <ActivityLine activity={myActivity} />
+              {canShareScreen && !media.sharingScreen && myActivity.sourceId && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    media.shareScreen(myActivity.sourceId, {
+                      withAudio: true,
+                      sourceName: myActivity.name,
+                      quality: { auto: true, contentType: "game" },
+                    })
+                  }
+                  disabled={media.screenStarting}
+                  title={t("activity.quickShare", { name: myActivity.name })}
+                  aria-label={t("activity.quickShare", { name: myActivity.name })}
+                  className="shrink-0 cursor-pointer rounded-lg p-1.5 text-emerald-600 transition hover:bg-slate-200 disabled:opacity-60 focus-visible:ring-2 focus-visible:ring-purple-500 dark:text-emerald-400 dark:hover:bg-slate-700"
+                >
+                  <MonitorPlay className="size-4" />
+                </button>
+              )}
+            </div>
+          )}
+          {media.sharingScreen && media.screenShareInfo && (
+            <ScreenShareStatus
+              info={media.screenShareInfo}
+              withAudio={media.screenAudioEnabled}
+            />
+          )}
           <div className="flex flex-1 gap-2 justify-between items-center min-w-0">
             {/* Estatísticas de conexão (ping/perda de pacote) - ver
               ConnectionStatusButton.jsx, dados vêm de

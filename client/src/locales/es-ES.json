@@ -495,7 +495,40 @@
     }
   },
   "voice": {
+    "live": "En directo",
     "ghostActive": "Estás en modo fantasma",
     "ghostMember": "Fantasma (solo lo ven los moderadores)"
+  },
+  "screenShareStatus": {
+    "monitor": "Pantalla completa",
+    "window": "Ventana",
+    "browser": "Pestaña del navegador",
+    "generic": "Compartiendo pantalla",
+    "audioOn": "Con audio",
+    "audioOff": "Sin audio"
+  },
+  "activity": {
+    "playing": "Jugando a",
+    "playingFor": "hace {{time}}",
+    "quickShare": "Transmitir {{name}}",
+    "showLabel": "Mostrar a qué estoy jugando",
+    "showHint": "Otros usuarios ven el juego abierto junto a tu nombre. Desactivado, solo tú lo ves (encima del ping, para compartir pantalla rápido).",
+    "detectLabel": "Permitir que NaveSpeak identifique juegos en ejecución",
+    "detectHint": "Esta función permite que NaveSpeak identifique posibles juegos en ejecución para facilitar compartir pantalla y poder mostrar a qué estoy jugando.",
+    "timeLabel": "Mostrar tiempo de juego",
+    "timeHint": "Muestra cuánto tiempo lleva jugando cada uno. Desactivado, nadie ve tu tiempo de juego y tú tampoco ves el de los demás.",
+    "admin": {
+      "title": "Juegos",
+      "help": "Catálogo de \"Jugando ahora\": la app detecta el juego por el nombre del ejecutable. Vale para todos los usuarios.",
+      "exe": "Ejecutable",
+      "name": "Nombre mostrado",
+      "add": "Añadir",
+      "remove": "Quitar",
+      "search": "Buscar juego o ejecutable",
+      "loadError": "No se pudo cargar el catálogo.",
+      "saveError": "No se pudo guardar el catálogo.",
+      "invalidExe": "Usa solo el nombre del archivo, terminado en .exe (ej.: juego.exe).",
+      "count": "{{count}} ejecutables"
+    }
   }
 }

@@ -1,7 +1,7 @@
 import { isRoomMember } from "../db/rooms.repo.js";
 import { findChannelById, listChannelsForServer } from "../db/channels.repo.js";
 import { channelIdParamSchema, roomIdParamSchema } from "../validation/schemas.js";
-import { listVoicePresence, voiceRoomOf } from "./voicePresence.js";
+import { listVoicePresence, voiceRoomOf, voiceActiveForMs } from "./voicePresence.js";
 import { listGhostIds } from "./voicePresence.js";
 import { computeEffectiveGhost } from "./voiceGhost.js";
 import { joinModsRoomIfModerator, modsRoomOf } from "./modsRoom.js";
@@ -18,7 +18,11 @@ import { canUserAccessChannel } from "./chat.handler.js";
 // moderador; o resto recebe a filtrada.
 async function voiceSnapshot(socket, channelId, isMod) {
   const full = isMod || socket.rooms.has(voiceRoomOf(channelId));
-  return { channelId, participants: await listVoicePresence(channelId, { full }) };
+  // Contador decidido pela lista completa (senão só-fantasmas apagaria o início).
+  const all = await listVoicePresence(channelId, { full: true });
+  const activeForMs = await voiceActiveForMs(channelId, all.length > 0);
+  const participants = full ? all : all.filter((p) => !p.ghost);
+  return { channelId, participants, activeForMs: participants.length ? activeForMs : null };
 }
 
 // presence:update de canal é para quem "vê" o canal: fantasma (set da voz) não

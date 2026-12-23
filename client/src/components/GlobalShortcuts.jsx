@@ -189,9 +189,9 @@ export default function GlobalShortcuts() {
           sources={pickerSources}
           title={t("preferences.shortcuts.pickerTitle")}
           defaultWithAudio={false}
-          onSelect={(sourceId, withAudio, quality) => {
+          onSelect={(sourceId, withAudio, quality, sourceName) => {
             setPickerSources(null);
-            media.shareScreen(sourceId, { withAudio, quality });
+            media.shareScreen(sourceId, { withAudio, quality, sourceName });
           }}
           onCancel={() => setPickerSources(null)}
         />

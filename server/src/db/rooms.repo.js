@@ -37,6 +37,20 @@ export async function findRoomById(roomId) {
 // Lista só as salas em que o usuário é membro - é essa junção com
 // room_members, e não o formato do ID, que impede um usuário de ver salas
 // alheias.
+// public_id de todo mundo que divide algum servidor com o usuário - mesma
+// audiência dos servidores em presenceBroadcast.js (snapshot de atividade).
+export async function listCoMemberPublicIds(userId) {
+  const { rows } = await pool.query(
+    `SELECT DISTINCT u.public_id AS id
+     FROM room_members mine
+     INNER JOIN room_members other ON other.room_id = mine.room_id
+     INNER JOIN users u ON u.id = other.user_id
+     WHERE mine.user_id = $1`,
+    [userId]
+  );
+  return rows.map((r) => r.id);
+}
+
 export async function listRoomsForUser(userId) {
   const { rows } = await pool.query(
     `${ROOM_WITH_CREATOR}

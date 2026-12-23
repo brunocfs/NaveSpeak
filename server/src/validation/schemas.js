@@ -154,6 +154,12 @@ export const messageContentSchema = z
       .max(TURBO_LIMITS.messageMaxCharsTurbo, `Mensagem muito longa (máx. ${TURBO_LIMITS.messageMaxCharsTurbo} caracteres).`)
   );
 
+// id de messages/private_messages (BIGINT): o client manda string ou number;
+// normaliza pra string de dígitos (pg devolve BIGINT como string).
+export const messageIdSchema = z
+  .union([z.string().regex(/^[1-9]\d{0,17}$/), z.number().int().positive().max(Number.MAX_SAFE_INTEGER)])
+  .transform(String);
+
 // Campos de identidade compartilhados entre cadastro (auth.routes.js) e
 // edição de perfil (users.routes.js) - uma única fonte de regra evita que os
 // dois pontos de entrada validem "quase a mesma coisa" e um dia divirjam.
@@ -447,6 +453,26 @@ export const soundIdParamSchema = z.string().uuid('ID de som inválido.');
 // PUT /api/users/me/join-sound - escolhe um som existente como som de entrada.
 export const joinSoundSelectSchema = z.object({ soundId: soundIdParamSchema }).strict();
 
+// Catálogo de jogos ("Jogando agora"): .exe em minúsculo -> nome exibido. O
+// Electron compara o nome do processo com a chave, então ela precisa ser só
+// um nome de arquivo .exe (sem caminho).
+const gameExeSchema = z
+  .string()
+  .max(64)
+  .regex(/^[a-z0-9 _.()+'-]+\.exe$/, 'Executável inválido (ex.: jogo.exe).');
+const gameNameSchema = z.string().trim().min(1).max(128);
+export const gameCatalogSchema = z
+  .record(gameExeSchema, gameNameSchema)
+  .refine((c) => Object.keys(c).length <= 1000, { message: 'Catálogo grande demais.' });
+
+// presence:activity (online.handler.js) - jogo detectado pelo Electron, ou null
+// quando fecha.
+export const presenceActivitySchema = z
+  // startedAt ausente = usuário desligou o tempo de sessão na privacidade.
+  .object({ name: gameNameSchema, startedAt: z.number().int().positive().optional() })
+  .strict()
+  .nullable();
+
 // PATCH /api/admin/settings (adminSettings.routes.js) - limites globais do
 // soundboard, editáveis só por admin da aplicação. Faixas generosas mas
 // finitas: sem teto, um admin distraído poderia configurar um limite absurdo
@@ -462,6 +488,7 @@ export const appSettingsUpdateSchema = z
     userBackgroundsServerEnabled: z.boolean().optional(),
     userBackgroundsMaxCount: z.number().int().min(1).max(50).optional(),
     turboBenefits: turboCatalogSchema.optional(),
+    gameCatalog: gameCatalogSchema.optional(),
   })
   .refine((data) => Object.keys(data).length > 0, { message: 'Nenhum campo para atualizar.' });
 

@@ -43,22 +43,14 @@ const store = createRoomPresenceStore('voice', (channelId) => `voice:channel:${c
 // em mediasoup.handler.js) recebe o estado atual, não só quem está na call.
 const mediaKey = (channelId) => `voice:channel:${channelId}:media`;
 // speakingRing (benefício, gravado no media:join) vai no roster pra todos verem o anel.
-const defaultMediaState = () => ({ micMuted: false, cameraOn: false, sharingScreen: false, deafened: false, speakingRing: false });
+const defaultMediaState = () => ({ micMuted: false, cameraOn: false, sharingScreen: false, sharingGame: false, deafened: false, speakingRing: false });
 
 export async function setVoiceMediaState(channelId, userId, patch) {
   try {
-    const raw = await redis.hget(mediaKey(channelId), userId);
-    let current = defaultMediaState();
-    if (raw) {
-      try {
-        current = { ...current, ...JSON.parse(raw) };
-      } catch {
-        /* mantém o default acima */
-      }
-    }
-    const next = { ...current, ...patch };
-    await redis.hset(mediaKey(channelId), userId, JSON.stringify(next));
-    return next;
+    // Script Lua (config/redis.js): mescla e zera sharingGame sem tela, atômico.
+    return JSON.parse(
+      await redis.mergeVoiceMedia(mediaKey(channelId), userId, JSON.stringify(defaultMediaState()), JSON.stringify(patch))
+    );
   } catch {
     // Fail-open: sem Redis, o estado de mídia no roster fica desativado (some
     // volta ao default false), mas a chamada em si continua funcionando -
@@ -116,6 +108,25 @@ export async function listGhostIds(channelId) {
     return await redis.smembers(ghostsKey(channelId));
   } catch {
     return [];
+  }
+}
+
+// Desde quando o canal tem gente na voz (epoch ms). Reconciliado a cada
+// leitura do roster: vazio apaga, com gente grava se ainda não houver (NX).
+// Devolve há quantos ms está ativo (não o epoch, pra não depender do relógio
+// do cliente) ou null. Fail-open: sem Redis, sem contador.
+const sinceKey = (channelId) => `voice:channel:${channelId}:since`;
+
+export async function voiceActiveForMs(channelId, active) {
+  try {
+    if (!active) {
+      await redis.del(sinceKey(channelId));
+      return null;
+    }
+    await redis.set(sinceKey(channelId), Date.now(), 'NX');
+    return Math.max(0, Date.now() - Number(await redis.get(sinceKey(channelId))));
+  } catch {
+    return null;
   }
 }
 
@@ -190,13 +201,15 @@ export async function listVoicePresence(channelId, { full = false } = {}) {
 // servidor (except). Chamada privada (sem serverId) não tem fantasma.
 export async function broadcastVoicePresence(io, channelId, serverId) {
   const participants = await listVoicePresence(channelId, { full: true });
+  const activeForMs = await voiceActiveForMs(channelId, participants.length > 0);
   const voiceRoom = voiceRoomOf(channelId);
   if (!serverId || !participants.some((p) => p.ghost)) {
-    io.to(serverId ? [voiceRoom, serverId] : voiceRoom).emit('voice:update', { channelId, participants });
+    io.to(serverId ? [voiceRoom, serverId] : voiceRoom).emit('voice:update', { channelId, participants, activeForMs });
     return participants;
   }
   const privileged = [voiceRoom, modsRoomOf(serverId)];
-  io.to(privileged).emit('voice:update', { channelId, participants });
-  io.to(serverId).except(privileged).emit('voice:update', { channelId, participants: participants.filter((p) => !p.ghost) });
+  io.to(privileged).emit('voice:update', { channelId, participants, activeForMs });
+  const visible = participants.filter((p) => !p.ghost);
+  io.to(serverId).except(privileged).emit('voice:update', { channelId, participants: visible, activeForMs: visible.length ? activeForMs : null });
   return participants;
 }

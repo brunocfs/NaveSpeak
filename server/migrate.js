@@ -125,6 +125,15 @@ async function migrateContentToText(pool) {
   }
 }
 
+// edited_at/deleted_at/deleted_by (editar/apagar mensagens) em bancos ja existentes.
+async function migrateMessageEditDelete(pool) {
+  for (const t of ['messages', 'private_messages']) {
+    await pool.query(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP NULL;`);
+    await pool.query(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP NULL;`);
+    await pool.query(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS deleted_by BIGINT NULL;`);
+  }
+}
+
 async function main() {
   const sql = await readFile(schemaPath, 'utf8');
 
@@ -142,6 +151,7 @@ async function main() {
     await migrateLegacyRoomInvites(pool);
     await migrateReportsStatusColumns(pool);
     await migrateContentToText(pool);
+    await migrateMessageEditDelete(pool);
     await pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS turbo_welcome_seen_at TIMESTAMPTZ NULL;');
     await ensureSystemUser(pool);
     console.log(`Migração aplicada com sucesso em "${process.env.DB_NAME}" (PostgreSQL).`);

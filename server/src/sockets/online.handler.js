@@ -1,5 +1,18 @@
-import { listRoomsForUser } from '../db/rooms.repo.js';
-import { markOnline, markOffline, setPreference, setIdle } from './onlineStore.js';
+import { listRoomsForUser, listCoMemberPublicIds } from '../db/rooms.repo.js';
+import { listFriendPublicIds } from '../db/friends.repo.js';
+import { getAppSettings } from '../db/appSettings.repo.js';
+import { redis } from '../config/redis.js';
+import { presenceActivitySchema } from '../validation/schemas.js';
+import { logSocketRateLimited } from '../observability/sockets.js';
+import {
+  markOnline,
+  markOffline,
+  setPreference,
+  setIdle,
+  setActivity,
+  getPublicActivity,
+  listOnlineUserIds,
+} from './onlineStore.js';
 import { listPendingCallInvites } from './callsStore.js';
 import { broadcastUserStatus } from './presenceBroadcast.js';
 import { logError } from '../observability/errors.js';
@@ -14,6 +27,22 @@ import { logError } from '../observability/errors.js';
 // membro em qualquer servidor do usuário sem precisar abrir cada um. O
 // evento só é reemitido para essas rooms, então usuários de servidores
 // diferentes nunca veem o status uns dos outros.
+const ACTIVITY_WINDOW_MS = 60_000;
+const ACTIVITY_MAX = 10;
+
+// Mesmo contador INCR+PEXPIRE do chat.handler.js, com chave própria pra não
+// gastar a cota de mensagens. Fail-open sem Redis.
+async function isActivityRateLimited(socket) {
+  const key = `ratelimit:activity:${socket.id}`;
+  try {
+    const count = await redis.incr(key);
+    if (count === 1) await redis.pexpire(key, ACTIVITY_WINDOW_MS);
+    return count > ACTIVITY_MAX;
+  } catch {
+    return false;
+  }
+}
+
 export function registerOnlineHandlers(io, socket) {
   const user = socket.data.user;
 
@@ -58,6 +87,40 @@ export function registerOnlineHandlers(io, socket) {
   socket.on('presence:idle', async (payload) => {
     await setIdle(user.id, Boolean(payload?.idle));
     await broadcastUserStatus(io, user);
+  });
+
+  // Jogo detectado pelo Electron (ver PresenceContext.jsx). O Electron só
+  // emite na troca de jogo; o limite segura um client adulterado em loop.
+  socket.on('presence:activity', async (payload) => {
+    if (await isActivityRateLimited(socket)) {
+      logSocketRateLimited('presence_activity');
+      return;
+    }
+    const parsed = presenceActivitySchema.safeParse(payload ?? null);
+    if (!parsed.success) return;
+    await setActivity(user.id, parsed.data);
+    await broadcastUserStatus(io, user);
+  });
+
+  // Carga inicial do client: catálogo de jogos (pro Electron detectar) e o
+  // que amigos/co-membros online estão jogando agora - dali em diante vem
+  // pelo presence:status. Mesma audiência do broadcast, nunca todo mundo.
+  socket.on('presence:sync', async (callback) => {
+    const ack = typeof callback === 'function' ? callback : () => {};
+    const [settings, friends, coMembers, online] = await Promise.all([
+      getAppSettings(),
+      listFriendPublicIds(user.internalId),
+      listCoMemberPublicIds(user.internalId),
+      listOnlineUserIds(),
+    ]);
+    const visible = new Set([...friends, ...coMembers]);
+    const activities = {};
+    for (const id of online) {
+      if (id === user.id || !visible.has(id)) continue;
+      const activity = await getPublicActivity(id);
+      if (activity) activities[id] = activity;
+    }
+    return ack({ catalog: settings.gameCatalog, activities });
   });
 
   socket.on('disconnect', async () => {

@@ -7,7 +7,7 @@ const MESSAGE_CACHE_TTL_SECONDS = 30;
 
 // Invalida o cache de histórico de um canal. O cache é por
 // (channelId, limit, beforeId), então varremos as chaves com SCAN + DEL.
-async function invalidateChannelMessageCache(channelId) {
+export async function invalidateChannelMessageCache(channelId) {
   const pattern = `messages:${channelId}:*`;
   try {
     let cursor = "0";
@@ -28,7 +28,7 @@ async function invalidateChannelMessageCache(channelId) {
 const ATTACHMENTS_AGG = `
   COALESCE(
     (SELECT json_agg(json_build_object('path', ma.path, 'name', ma.name, 'size', ma.size, 'mime', ma.mime) ORDER BY ma.position)
-     FROM message_attachments ma WHERE ma.message_id = m.id),
+     FROM message_attachments ma WHERE ma.message_id = m.id AND m.deleted_at IS NULL),
     '[]'
   ) AS attachments`;
 
@@ -54,7 +54,8 @@ export async function createMessage({ channelId, userId, content, attachments = 
   }
 
   const { rows } = await pool.query(
-    `SELECT m.id, m.channel_id, m.content, m.created_at,
+    `SELECT m.id, m.channel_id, CASE WHEN m.deleted_at IS NULL THEN m.content ELSE '' END AS content, m.created_at,
+            m.edited_at, m.deleted_at, (m.deleted_at IS NOT NULL AND m.deleted_by <> m.user_id) AS deleted_by_moderator,
             u.public_id AS user_id, u.username, u.avatar_path AS "avatarPath",
             ${publicNameStyleSql("u")} AS "nameStyle",
             ${ATTACHMENTS_AGG}
@@ -64,6 +65,56 @@ export async function createMessage({ channelId, userId, content, attachments = 
   );
   await invalidateChannelMessageCache(channelId);
   return rows[0];
+}
+
+const MESSAGE_SELECT = `SELECT m.id, m.channel_id,
+            CASE WHEN m.deleted_at IS NULL THEN m.content ELSE '' END AS content, m.created_at,
+            m.edited_at, m.deleted_at, (m.deleted_at IS NOT NULL AND m.deleted_by <> m.user_id) AS deleted_by_moderator,
+            u.public_id AS user_id, u.username, u.avatar_path AS "avatarPath",
+            ${publicNameStyleSql("u")} AS "nameStyle",
+            ${ATTACHMENTS_AGG}
+     FROM messages m INNER JOIN users u ON u.id = m.user_id`;
+
+// Dados crus pra autorizar editar/apagar. ageMs calculado no banco (evita
+// divergencia de fuso do TIMESTAMP). authorId = public_id do autor.
+export async function findMessageForModeration(messageId) {
+  const { rows } = await pool.query(
+    `SELECT m.id, m.channel_id, m.deleted_at AS "deletedAt", u.public_id AS "authorId", u.is_system AS "isSystem",
+            (EXTRACT(EPOCH FROM (now() - m.created_at)) * 1000)::float8 AS "ageMs"
+     FROM messages m INNER JOIN users u ON u.id = m.user_id WHERE m.id = $1`,
+    [messageId],
+  );
+  return rows[0] ?? null;
+}
+
+// Edita so o texto (anexos intactos). Guarda deleted_at IS NULL contra corrida.
+export async function updateMessageContent(messageId, content) {
+  const { rowCount } = await pool.query(
+    "UPDATE messages SET content = $2, edited_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    [messageId, content],
+  );
+  if (!rowCount) return null;
+  const { rows } = await pool.query(`${MESSAGE_SELECT} WHERE m.id = $1`, [messageId]);
+  await invalidateChannelMessageCache(rows[0].channel_id);
+  return rows[0];
+}
+
+// Soft delete: texto e anexos ficam no banco, SELECTs escondem. deletedBy = id interno.
+export async function softDeleteMessage(messageId, deletedBy) {
+  const { rows } = await pool.query(
+    `UPDATE messages m SET deleted_at = now(), deleted_by = $2
+     WHERE m.id = $1 AND m.deleted_at IS NULL
+     RETURNING m.channel_id, (m.deleted_by <> m.user_id) AS "byModerator"`,
+    [messageId, deletedBy],
+  );
+  if (!rows[0]) return null;
+  await invalidateChannelMessageCache(rows[0].channel_id);
+  return rows[0];
+}
+
+export async function messageHasAttachments(messageId) {
+  const { rowCount } = await pool.query("SELECT 1 FROM message_attachments WHERE message_id = $1 LIMIT 1", [messageId]);
+  return rowCount > 0;
 }
 
 export async function listMessagesForChannel(
@@ -93,7 +144,8 @@ export async function listMessagesForChannel(
   }
 
   const { rows } = await pool.query(
-    `SELECT m.id, m.channel_id, m.content, m.created_at,
+    `SELECT m.id, m.channel_id, CASE WHEN m.deleted_at IS NULL THEN m.content ELSE '' END AS content, m.created_at,
+            m.edited_at, m.deleted_at, (m.deleted_at IS NOT NULL AND m.deleted_by <> m.user_id) AS deleted_by_moderator,
             u.public_id AS user_id, u.username, u.avatar_path AS "avatarPath",
             ${publicNameStyleSql("u")} AS "nameStyle",
             ${ATTACHMENTS_AGG}
@@ -148,6 +200,7 @@ export async function getUnreadCountsForServer(userId, serverId) {
      LEFT JOIN channel_reads cr ON cr.user_id = $1 AND cr.channel_id = m.channel_id
      WHERE c.server_id = $2
        AND m.user_id <> $1
+       AND m.deleted_at IS NULL
        AND m.id > COALESCE(cr.last_read_message_id, 0)
      GROUP BY m.channel_id`,
     [userId, serverId],
@@ -166,6 +219,7 @@ export async function getUnreadCountsByServer(userId) {
      INNER JOIN room_members rm ON rm.room_id = c.server_id AND rm.user_id = $1
      LEFT JOIN channel_reads cr ON cr.user_id = $1 AND cr.channel_id = m.channel_id
      WHERE m.user_id <> $1
+       AND m.deleted_at IS NULL
        AND m.id > COALESCE(cr.last_read_message_id, 0)
      GROUP BY c.server_id`,
     [userId],

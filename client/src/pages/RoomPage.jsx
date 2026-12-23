@@ -48,8 +48,39 @@ import DownloadAppLink from "../components/DownloadAppLink.jsx";
 import ScreenSourcePicker from "../components/ScreenSourcePicker.jsx";
 import StyledUsername from "../components/StyledUsername.jsx";
 import TurboBadge from "../components/TurboBadge.jsx";
+import ActivityLine from "../components/ActivityLine.jsx";
+import { usePresence } from "../context/PresenceContext.jsx";
 import { isElectron, listScreenSources } from "../api/media.js";
 import { useMediaQuery } from "../hooks/useMediaQuery.js";
+
+// "4:07" / "1:02:33" desde `since` (epoch ms local).
+function formatClock(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const mmss = `${String(Math.floor((s % 3600) / 60)).padStart(s >= 3600 ? 2 : 1, "0")}:${String(s % 60).padStart(2, "0")}`;
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${mmss}` : mmss;
+}
+
+// Componente próprio pra que o tick de 1s re-renderize só o contador.
+function VoiceActiveTimer({ since, active }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  return (
+    // Canal ativo tem fundo invertido (slate-900 / dark slate-100): inverte o tom do roxo junto.
+    <span
+      className={`shrink-0 text-xs font-medium tabular-nums ${
+        active
+          ? "text-purple-300 dark:text-purple-700"
+          : "text-purple-600 dark:text-purple-400"
+      }`}
+    >
+      {formatClock(now - since)}
+    </span>
+  );
+}
+
 export default function RoomPage(serverId) {
   const { roomId } = serverId;
   const navigate = useNavigate();
@@ -108,6 +139,7 @@ export default function RoomPage(serverId) {
   // e um Map indexado por channelId nunca perde esse evento só porque o
   // canal ainda não existe no array no momento em que ele chega.
   const [voiceRosters, setVoiceRosters] = useState({});
+  const [voiceActiveSince, setVoiceActiveSince] = useState({});
   const [error, setError] = useState(null);
   // Lista de servidores do cabeçalho (mesmo estilo/dado de RoomsPage.jsx) -
   // carregada à parte de `room` (que é só o servidor ABERTO agora), pra
@@ -131,6 +163,8 @@ export default function RoomPage(serverId) {
   // não de um hook local aqui - assim sair da tela da sala não desconecta a
   // chamada. Ver context/MediaSessionContext.jsx.
   const { t } = useTranslation();
+  // "Jogando agora" dos membros (PresenceContext, alimentado por presence:status).
+  const { activities } = usePresence();
   const media = useMediaSession();
   const preferences = usePreferences();
   // Nó onde o VoicePanel (global, montado em App.jsx) deve portar seu
@@ -286,6 +320,26 @@ export default function RoomPage(serverId) {
   function switchScreenSource() {
     openSourcePicker("switch");
   }
+
+  // Ordem do roster de voz da sidebar: quem compartilha tela, depois quem tem
+  // câmera, depois o resto; dentro de cada grupo, pelo nome exibido. Pra si
+  // mesmo usa o estado local, a mesma fonte dos ícones da linha.
+  function sortVoiceRoster(participants) {
+    const rank = (p) => {
+      const { sharingScreen, cameraOn } = p.userId === user?.id ? media : p;
+      return sharingScreen ? 0 : cameraOn ? 1 : 2;
+    };
+    return [...participants].sort(
+      (a, b) =>
+        rank(a) - rank(b) ||
+        displayName(a.userId, a.username).localeCompare(
+          displayName(b.userId, b.username),
+          undefined,
+          { sensitivity: "accent" },
+        ),
+    );
+  }
+
   const showingVoicePanel =
     isVoice && media.voiceChannelId === activeChannel?.id && media.connected;
 
@@ -537,6 +591,12 @@ export default function RoomPage(serverId) {
         ...prev,
         [update.channelId]: update.participants ?? [],
       }));
+      // Servidor manda "há quantos ms", convertido pro relógio local aqui.
+      setVoiceActiveSince((prev) => ({
+        ...prev,
+        [update.channelId]:
+          update.activeForMs == null ? null : Date.now() - update.activeForMs,
+      }));
     }
 
     if (socket.connected) serverJoin();
@@ -675,6 +735,10 @@ export default function RoomPage(serverId) {
   // Apelido: o próprio sempre; o de outros só com MANAGE_NICKNAMES (dono/
   // ADMINISTRATOR incluídos via hasPermission). Servidor reforça no PATCH.
   const canManageNicknames = hasPermission(myPermissions, "MANAGE_NICKNAMES");
+  // Apagar mensagem de outros (editar é só do autor). Dono/ADMINISTRATOR
+  // herdam; o servidor reconfere.
+  const canManageMessages =
+    isOwner || hasPermission(myPermissions, "MANAGE_MESSAGES");
   const nicknameEditor = (userId, username) =>
     userId === user?.id || canManageNicknames
       ? () => setNicknameTarget({ userId, username })
@@ -976,17 +1040,23 @@ export default function RoomPage(serverId) {
                       <li>
                         <button
                           onClick={() => openVoiceChannel(c.id)}
-                          className={`w-full truncate rounded-xl px-3 py-2 mb-2 text-left text-sm font-medium transition ${
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 mb-2 text-left text-sm font-medium transition ${
                             c.id === activeChannelId
                               ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
                               : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
                           }`}
                         >
-                          🔊 {c.name}
+                          <span className="truncate">🔊 {c.name}</span>
+                          {voiceActiveSince[c.id] != null && (
+                            <VoiceActiveTimer
+                              since={voiceActiveSince[c.id]}
+                              active={c.id === activeChannelId}
+                            />
+                          )}
                         </button>
                       </li>
                       <ul className="flex flex-col gap-2">
-                        {(voiceRosters[c.id] ?? []).map((p) => {
+                        {sortVoiceRoster(voiceRosters[c.id] ?? []).map((p) => {
                           const isSelf = p.userId === user?.id;
 
                           // Só há stream de mic pra analisar quando ESTE usuário
@@ -1080,6 +1150,11 @@ export default function RoomPage(serverId) {
                               cameraOn={cameraOn}
                               member={members.find((m) => m.id === p.userId)}
                               sharingScreen={sharingScreen}
+                              sharingGame={
+                                isSelf
+                                  ? media.sharingGame
+                                  : Boolean(p.sharingGame)
+                              }
                               volumeControl={
                                 isSelf
                                   ? null
@@ -1295,6 +1370,7 @@ export default function RoomPage(serverId) {
                   channel={activeChannel}
                   room={room}
                   roles={roles}
+                  canManageMessages={canManageMessages}
                 />
               </div>
             </div>
@@ -1389,20 +1465,27 @@ export default function RoomPage(serverId) {
                                   </span>
                                   {/* Cor da role no span externo; estilo TURBO
                                       (se tiver cor própria) sobrescreve no interno. */}
-                                  <span
-                                    className="truncate text-sm font-medium text-slate-800 dark:text-slate-100"
-                                    style={
-                                      group.color
-                                        ? { color: group.color }
-                                        : undefined
-                                    }
-                                  >
-                                    <StyledUsername
-                                      username={displayName(m.id, m.username)}
-                                      style={m.nameStyle}
-                                    />
-                                  </span>
-                                  {m.isTurbo && <TurboBadge />}
+                                  <div className="min-w-0">
+                                    <div className="flex min-w-0 items-center gap-1">
+                                      <span
+                                        className="truncate text-sm font-medium text-slate-800 dark:text-slate-100"
+                                        style={
+                                          group.color
+                                            ? { color: group.color }
+                                            : undefined
+                                        }
+                                      >
+                                        <StyledUsername
+                                          username={displayName(m.id, m.username)}
+                                          style={m.nameStyle}
+                                        />
+                                      </span>
+                                      {m.isTurbo && <TurboBadge />}
+                                    </div>
+                                    {isOnline && (
+                                      <ActivityLine activity={activities[m.id]} withElapsed />
+                                    )}
+                                  </div>
                                 </div>
 
                                 {/* <span
@@ -1484,11 +1567,11 @@ export default function RoomPage(serverId) {
           defaultWithAudio={
             screenPickerMode === "switch" ? media.screenAudioEnabled : false
           }
-          onSelect={(sourceId, withAudio, quality) => {
+          onSelect={(sourceId, withAudio, quality, sourceName) => {
             setScreenPickerSources(null);
             if (screenPickerMode === "switch")
-              media.switchScreenSource(sourceId, { withAudio, quality });
-            else media.shareScreen(sourceId, { withAudio, quality });
+              media.switchScreenSource(sourceId, { withAudio, quality, sourceName });
+            else media.shareScreen(sourceId, { withAudio, quality, sourceName });
           }}
           onCancel={() => setScreenPickerSources(null)}
         />

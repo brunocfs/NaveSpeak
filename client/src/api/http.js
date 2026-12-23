@@ -35,15 +35,29 @@ async function rawRequest(path, options = {}) {
   return res;
 }
 
-async function tryRefresh() {
+// Single-flight: o refresh rotaciona o cookie, então chamadas paralelas
+// (interceptor + socket) devem compartilhar a mesma requisição.
+let inflight = null;
+export function refreshSession() {
+  return (inflight ??= doRefresh().finally(() => {
+    inflight = null;
+  }));
+}
+
+export const tryRefresh = () => refreshSession().then((r) => r === 'ok');
+
+// 'ok' | 'denied' (401/403: sessão realmente inválida) | 'transient' (5xx/429).
+// Falha de rede lança.
+async function doRefresh() {
   const res = await rawRequest('/auth/refresh', { method: 'POST' });
   if (!res.ok) {
+    if (res.status >= 500 || res.status === 429) return 'transient';
     accessToken = null;
-    return false;
+    return 'denied';
   }
   const data = await res.json();
   accessToken = data.accessToken;
-  return true;
+  return 'ok';
 }
 
 export async function apiRequest(path, options = {}) {

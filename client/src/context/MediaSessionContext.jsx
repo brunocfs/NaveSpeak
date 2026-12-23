@@ -23,6 +23,7 @@ import {
 import { useAuth } from './AuthContext.jsx';
 import { useWindowPopout } from '../hooks/useWindowPopout.js';
 import { usePreferences } from './PreferencesContext.jsx';
+import { usePresence } from './PresenceContext.jsx';
 import { createRnnoiseStream } from '../audio/rnnoise.js';
 import { createGtcrnStream } from '../audio/gtcrn.js';
 import { createDeepFilterNetStream } from '../audio/deepfilternet.js';
@@ -221,10 +222,17 @@ function emitAsync(socket, event, payload) {
 // "Conectando" (sem RTT no send), a pessoa ouvia/via todo mundo (recv é outro
 // transport) mas ninguém a ouvia e a câmera dela congelava pros outros.
 // 'disconnected' às vezes volta sozinho - espera um pouco antes de reiniciar.
-function autoRestartIce(socket, channelId, transport) {
+function autoRestartIce(socket, channelId, transport, direction) {
   let timer = null;
   const restart = () => {
     if (transport.closed) return;
+    // O estado disconnected/failed em si já é reportado por watchTransportState;
+    // aqui só marca que o restart de fato disparou.
+    reportClientEvent('webrtc_ice_connection_state_changed', {
+      state: transport.connectionState,
+      transport_direction: direction,
+      message: 'ice_restart',
+    });
     emitAsync(socket, 'media:restartIce', { channelId, transportId: transport.id })
       .then(({ iceParameters }) => !transport.closed && transport.restartIce({ iceParameters }))
       .catch((err) => console.error('[ice] restart falhou:', err));
@@ -368,6 +376,14 @@ export function MediaSessionProvider({ children }) {
   const [remoteStreams, setRemoteStreams] = useState([]);
   const [error, setError] = useState(null);
   const [sharingScreen, setSharingScreen] = useState(false);
+  // { sourceId, sourceName, surface, resolution, frameRate, startedAt } do MEU share
+  // (ScreenShareStatus). Qualidade é a configurada; startedAt zera na troca
+  // de fonte.
+  const [screenShareInfo, setScreenShareInfo] = useState(null);
+  // Share iniciando: o ref é a trava (clique duplo criaria 2 producers), o
+  // estado só desabilita o botão.
+  const screenStartingRef = useRef(false);
+  const [screenStarting, setScreenStarting] = useState(false);
   // Áudio OPCIONAL do compartilhamento de tela (system/app audio, produzido
   // como um producer À PARTE do vídeo - ver shareScreen/startScreenAudio
   // abaixo). O volume é só de quem OUVE (local, per-listener, vive em
@@ -474,6 +490,7 @@ export function MediaSessionProvider({ children }) {
   const gainRef = useRef(null);
   const micProducerRef = useRef(null);
   const screenProducerRef = useRef(null);
+  const lastDisconnectRef = useRef(null); // { at, ctx } do último socket 'disconnect'
   // Modo automático (fase 7): { controller, fps, resolution, captureHeight, mimeType, contentType, limits }
   // - null no modo manual ou sem compartilhamento.
   const screenAutoRef = useRef(null);
@@ -545,7 +562,9 @@ export function MediaSessionProvider({ children }) {
     pushToTalkEnabled,
     pushToTalkKey,
     micVolume,
+    showActivity,
   } = usePreferences();
+  const { myActivity } = usePresence();
   // Ref (não dep de buildMicChain): mudar o volume ajusta o GainNode ao vivo
   // (efeito mais abaixo), nunca recria a cadeia/reabre o microfone.
   const micVolumeRef = useRef(micVolume);
@@ -706,7 +725,13 @@ export function MediaSessionProvider({ children }) {
     // chamada morta até ele perceber e reentrar na mão.
     async function handleReconnect() {
       const channelId = channelIdRef.current;
-      if (!channelId) return;
+      if (!channelId) {
+        // Fora da voz: sem rejoin, só reporta a queda guardada.
+        const d = lastDisconnectRef.current;
+        lastDisconnectRef.current = null;
+        if (d) reportClientEvent('client_websocket_error', { error_code: 'SOCKET_DISCONNECT', message: `${d.ctx} downMs=${Date.now() - d.at}` });
+        return;
+      }
       reportClientEvent('webrtc_reconnect_attempted', { error_code: 'SOCKET_RECONNECTED' });
       // Captura ANTES de leaveVoiceRef - leaveVoice (chamado logo abaixo,
       // mesmo com keepMeta) sempre reseta muted/deafened pra false, porque
@@ -732,8 +757,21 @@ export function MediaSessionProvider({ children }) {
       // (que podia falhar/atrasar sob latência alta) tentava re-pausar. Sem
       // essa janela, quem nunca mutou (caso comum) não perde nada - segue o
       // mesmíssimo caminho de antes, sem round-trip a mais.
-      await leaveVoiceRef.current({ keepMeta: true });
-      await joinVoiceRef.current(channelId, { startMuted: wasMuted || wasDeafened });
+      const t0 = Date.now();
+      const down = lastDisconnectRef.current;
+      lastDisconnectRef.current = null;
+      const downInfo = down ? `${down.ctx} downMs=${t0 - down.at} ` : '';
+      try {
+        await leaveVoiceRef.current({ keepMeta: true });
+        await joinVoiceRef.current(channelId, { startMuted: wasMuted || wasDeafened });
+        reportClientEvent('webrtc_reconnect_attempted', { error_code: 'SOCKET_REJOIN', message: `${downInfo}ok=true ms=${Date.now() - t0}` });
+      } catch (err) {
+        reportClientEvent('client_websocket_error', {
+          error_code: 'SOCKET_REJOIN_FAILED',
+          message: `${downInfo}ok=false ms=${Date.now() - t0} error=${err?.message ?? err}`.slice(0, 300),
+        });
+        throw err;
+      }
 
       // Religa a câmera DEPOIS do rejoin (precisa do sendTransport novo, que
       // só existe a partir daqui) - pede o device salvo de novo via
@@ -761,6 +799,12 @@ export function MediaSessionProvider({ children }) {
     // chamada ativa continuaria com câmera/mic ligados e transports "vivos"
     // no cliente mesmo depois do logout.
     function handleDisconnect(reason) {
+      // Não reporta agora: a rede acabou de cair e o fetch se perderia.
+      // handleReconnect envia junto com o log do rejoin.
+      if (reason !== 'io client disconnect') lastDisconnectRef.current = {
+        at: Date.now(),
+        ctx: `reason=${reason} inVoice=${!!channelIdRef.current} share=${!!screenProducerRef.current} vis=${document.visibilityState} online=${navigator.onLine}`,
+      };
       if (reason === 'io client disconnect' && channelIdRef.current) {
         leaveVoiceRef.current();
       }
@@ -910,6 +954,7 @@ export function MediaSessionProvider({ children }) {
       setConnected(false);
       setMuted(false);
       setSharingScreen(false);
+      setScreenShareInfo(null);
       setScreenAudioEnabled(false);
       setCameraOn(false);
       setDeafened(false);
@@ -1188,7 +1233,7 @@ export function MediaSessionProvider({ children }) {
             .catch(errback);
         });
         watchTransportState(sendTransport, 'send');
-        autoRestartIce(socket, channelId, sendTransport);
+        autoRestartIce(socket, channelId, sendTransport, 'send');
         sendTransportRef.current = sendTransport;
 
         const recvParams = await emitAsync(socket, 'media:createTransport', {
@@ -1206,7 +1251,7 @@ export function MediaSessionProvider({ children }) {
             .catch(errback);
         });
         watchTransportState(recvTransport, 'recv');
-        autoRestartIce(socket, channelId, recvTransport);
+        autoRestartIce(socket, channelId, recvTransport, 'recv');
         recvTransportRef.current = recvTransport;
 
         // Captura + supressor de ruído + gate, ver buildMicChain acima -
@@ -1537,15 +1582,21 @@ export function MediaSessionProvider({ children }) {
         track: rawAudioTrack,
         appData: { source: 'screen-audio' },
       });
+      // Share parou/trocou durante o produce: este áudio já não vale.
+      if (activeScreenAudioTrackRef.current !== rawAudioTrack) {
+        await closeProducer(producer);
+        return;
+      }
       screenAudioProducerRef.current = producer;
       setScreenAudioEnabled(true);
     } catch (err) {
       console.error(err);
+      if (activeScreenAudioTrackRef.current !== rawAudioTrack) return;
       activeScreenAudioTrackRef.current = null;
       setScreenAudioEnabled(false);
       setError('Não foi possível incluir o áudio no compartilhamento de tela - seguindo só com o vídeo.');
     }
-  }, []);
+  }, [closeProducer]);
 
   const stopScreenAudio = useCallback(async () => {
     await closeProducer(screenAudioProducerRef.current);
@@ -1565,7 +1616,7 @@ export function MediaSessionProvider({ children }) {
   // `withAudio` pede o áudio do sistema/app junto (ver requestScreenStream
   // em api/media.js) - sempre opcional, sem áudio nenhum se omitido/recusado.
   const shareScreen = useCallback(
-    async (sourceId, { withAudio = false, quality, retried = false } = {}) => {
+    async (sourceId, { withAudio = false, quality, sourceName, retried = false } = {}) => {
       if (!sendTransportRef.current) {
         setError('Entre na voz antes de compartilhar a tela.');
         return;
@@ -1574,6 +1625,13 @@ export function MediaSessionProvider({ children }) {
         setError('Um moderador bloqueou sua mídia neste canal.');
         return;
       }
+      if (!retried) {
+        if (screenStartingRef.current) return;
+        screenStartingRef.current = true;
+        setScreenStarting(true);
+      }
+      // Saiu da voz (ou reentrou) enquanto iniciava = transport diferente.
+      const transport = sendTransportRef.current;
       setError(null);
       if (!retried) screenNoLayersRef.current = false; // 'sem camadas neste share' vale também no retry do teto
       screenLayerCheckRef.current = null;
@@ -1582,6 +1640,7 @@ export function MediaSessionProvider({ children }) {
       const q = clampScreenQuality(quality, turboLimitsRef.current);
       let stream = null;
       let producer = null;
+      let captureEnded = false;
       try {
         // Automático: fps fixo (jogo 60/texto 30; 30 se 720p60 não for smooth no
         // codec escolhido) e captura na resolução-teto do plano; a escada de
@@ -1676,8 +1735,16 @@ export function MediaSessionProvider({ children }) {
         // pararia sozinho ao fechar. As tracks são paradas em stopScreenShare.
         const layered = Boolean(produceOptions.encodings[0].scalabilityMode);
         screenAckLayersRef.current = null;
+        // Captura encerrada durante o início (ex.: na escolha do codec): aborta em
+        // silêncio, o catch limpa. Sem isto o mediasoup recusa com erro técnico.
+        const assertCaptureAlive = () => {
+          if (track.readyState !== 'ended') return;
+          captureEnded = true;
+          throw new Error('A captura terminou durante o início do compartilhamento.');
+        };
+        assertCaptureAlive();
         try {
-          producer = await sendTransportRef.current.produce({
+          producer = await transport.produce({
             track,
             ...produceOptions,
             ...(layered && { stopTracks: false }),
@@ -1687,13 +1754,26 @@ export function MediaSessionProvider({ children }) {
           // Falhou com scalabilityMode (erro que NÃO veio do ack do servidor):
           // uma nova tentativa sem camadas, mesma track.
           if (!layered || err.fromAck) throw err;
+          assertCaptureAlive();
           console.warn('[screen] produce com L1T2 falhou, tentando sem camadas:', err.message);
           screenNoLayersRef.current = true;
           if (screenAutoRef.current) screenAutoRef.current.scalabilityMode = undefined;
           const enc = { ...produceOptions.encodings[0] };
           delete enc.scalabilityMode;
           produceOptions = { ...produceOptions, encodings: [enc] };
-          producer = await sendTransportRef.current.produce({ track, ...produceOptions, appData: { source: 'screen' } });
+          producer = await transport.produce({ track, ...produceOptions, appData: { source: 'screen' } });
+        }
+        if (sendTransportRef.current !== transport) {
+          producer.close();
+          producer = null; // o catch limpa a captura
+          throw new Error('Saiu da voz durante o início do compartilhamento.');
+        }
+        // Captura terminou durante o produce: o 'ended' dela rodou antes de haver
+        // producer pra fechar, então fecha aqui (no servidor também) e aborta.
+        if (track.readyState === 'ended') {
+          await closeProducer(producer);
+          producer = null;
+          assertCaptureAlive();
         }
         screenProduceBaseRef.current = produceOptions;
         screenProducerRef.current = producer;
@@ -1701,6 +1781,8 @@ export function MediaSessionProvider({ children }) {
         // só para a track se o stream já estiver no estado (ver limpeza do leaveVoice).
         setLocalScreenStream(stream);
         await applyScreenSenderParams(producer.rtpSender, q, false);
+        // Parou/saiu durante o await: quem parou já limpou tudo.
+        if (screenProducerRef.current !== producer) return;
         if (produceOptions.encodings[0].scalabilityMode) {
           if (screenAckLayersRef.current === 1) {
             // Servidor removeu as camadas (flag mudou): não paga o custo à toa.
@@ -1711,11 +1793,20 @@ export function MediaSessionProvider({ children }) {
             } catch (err) {
               console.warn('[screen] L1T1 falhou:', err.message);
             }
+            if (screenProducerRef.current !== producer) return;
             if (screenAutoRef.current) screenAutoRef.current.scalabilityMode = undefined;
           } else {
             screenLayerCheckRef.current = { ticks: 0, hw: Boolean(codec) };
           }
         }
+        setScreenShareInfo({
+          sourceId,
+          sourceName,
+          surface: track.getSettings().displaySurface,
+          resolution: auto?.resolution ?? q.resolution,
+          frameRate: auto?.fps ?? q.frameRate,
+          startedAt: Date.now(),
+        });
         setSharingScreen(true);
         // "shareScreen" toca via handleVoiceUpdate (voice:update, mesmo
         // motivo do comentário em joinVoice acima) - o broadcast que marca
@@ -1738,19 +1829,27 @@ export function MediaSessionProvider({ children }) {
           }
           stream.getTracks().forEach((t) => t.stop());
         }
+        // Saiu da voz ou encerrou a captura: sem retry nem erro.
+        if (captureEnded || sendTransportRef.current !== transport) return;
         // O teto caiu no meio da sessão (TURBO revogado/modo trocado): usa o
         // teto que o servidor informou e tenta UMA vez de novo.
         if (err.code === 'screen_bitrate_limit' && !retried && err.maxBitrateKbps) {
           turboLimitsRef.current = { ...turboLimitsRef.current, screenMaxBitrateKbps: err.maxBitrateKbps };
           refetchTurboRef.current?.();
-          return shareScreen(sourceId, { withAudio, quality: q, retried: true });
+          // await: a trava só solta (finally) depois da nova tentativa.
+          return await shareScreen(sourceId, { withAudio, quality: q, sourceName, retried: true });
         }
         if (err.name !== 'NotAllowedError') {
           setError(err.message ?? 'Não foi possível compartilhar a tela.');
         }
+      } finally {
+        if (!retried) {
+          screenStartingRef.current = false;
+          setScreenStarting(false);
+        }
       }
     },
-    [mediaLocked, startScreenAudio]
+    [mediaLocked, startScreenAudio, closeProducer]
   );
 
   const stopScreenShare = useCallback(async () => {
@@ -1760,17 +1859,44 @@ export function MediaSessionProvider({ children }) {
     screenAutoRef.current = null;
     setScreenAutoRung(null);
     activeScreenVideoTrackRef.current = null;
-    if (screenAudioProducerRef.current) await stopScreenAudioRef.current();
+    await stopScreenAudioRef.current(); // mesmo sem producer: cancela um áudio ainda iniciando
     setLocalScreenStream((stream) => {
       stream?.getTracks().forEach((t) => t.stop());
       return null;
     });
     setSharingScreen(false);
+    setScreenShareInfo(null);
   }, [closeProducer]);
 
   useEffect(() => {
     stopScreenShareRef.current = stopScreenShare;
   }, [stopScreenShare]);
+
+  // A janela que compartilho é a do jogo detectado? O roster só mostra o nome
+  // do jogo ao lado de "AO VIVO" nesse caso. Com "Mostrar o que estou jogando"
+  // desligado é sempre false, inclusive na própria linha. No navegador não há
+  // sourceId nem jogo detectado.
+  const sharingGame = Boolean(
+    sharingScreen && showActivity && screenShareInfo?.sourceId && screenShareInfo.sourceId === myActivity?.sourceId
+  );
+  const sentSharingGameRef = useRef(false);
+  useEffect(() => {
+    // Parou de compartilhar: o servidor já zera a flag sozinho.
+    if (!sharingScreen) {
+      sentSharingGameRef.current = false;
+      return;
+    }
+    if (sentSharingGameRef.current === sharingGame) return;
+    sentSharingGameRef.current = sharingGame;
+    socket.emit('media:setSharingGame', { channelId: channelIdRef.current, sharingGame });
+  }, [socket, sharingScreen, sharingGame]);
+
+  // Fonte que transmito: se for a janela de um jogo, o Electron fixa a detecção
+  // nela. Roda na montagem com null, pra limpar o estado depois de um reload.
+  const sharedSourceId = screenShareInfo?.sourceId ?? null;
+  useEffect(() => {
+    window.naveSpeak?.activity?.setSharing?.(sharedSourceId);
+  }, [sharedSourceId]);
 
   // Tipo de conteúdo da sessão de tela atual (o picker na troca de fonte usa
   // este, não o do localStorage).
@@ -1792,11 +1918,11 @@ export function MediaSessionProvider({ children }) {
   // não existe, nem "remover" áudio sem fechar o producer de verdade) - mas
   // isso nunca afeta o vídeo, que já trocou por replaceTrack acima.
   const switchScreenSource = useCallback(
-    async (sourceId, { withAudio, quality } = {}) => {
+    async (sourceId, { withAudio, quality, sourceName } = {}) => {
       await screenReproducingRef.current; // re-produce sem camadas em andamento (fase 6)
       if (!screenProducerRef.current) {
         // Sem compartilhamento ativo pra trocar - trata como um início normal.
-        return shareScreen(sourceId, { withAudio, quality });
+        return shareScreen(sourceId, { withAudio, quality, sourceName });
       }
       setError(null);
       // Sessão automática: fps/resolução de captura ficam os do início. Sessão
@@ -1821,6 +1947,12 @@ export function MediaSessionProvider({ children }) {
         stream = captured.stream;
         const { hasAudio, audioError } = captured;
         const [newTrack] = stream.getVideoTracks();
+        // Compara a TRACK ativa, não o producer: o re-produce sem camadas troca
+        // o producer com o share vivo; parar/sair/outra troca mudam a track.
+        const stale = (track) => !screenProducerRef.current || activeScreenVideoTrackRef.current !== track;
+        const stopNew = () => stream.getTracks().forEach((t) => t.stop());
+        await screenReproducingRef.current;
+        if (stale(prevTrack)) return stopNew();
         // Sem `quality` (troca só de fonte) mantém o hint da captura atual.
         newTrack.contentHint = screenContentHint(sessionQ);
         // ANTES de qualquer stop() da track antiga (mais abaixo) - é essa
@@ -1834,6 +1966,7 @@ export function MediaSessionProvider({ children }) {
 
         await screenProducerRef.current.replaceTrack({ track: newTrack });
         replaced = true;
+        if (stale(newTrack)) return stopNew();
 
         // getTracks() (não só getVideoTracks()) de propósito: também para a
         // track de ÁUDIO crua da captura anterior, se havia uma - sem isso
@@ -1847,6 +1980,15 @@ export function MediaSessionProvider({ children }) {
           });
           return stream;
         });
+        // Sessão automática mantém a qualidade do início (o `q` do picker não vale).
+        setScreenShareInfo((prev) => ({
+          ...prev,
+          sourceId,
+          sourceName,
+          surface: newTrack.getSettings().displaySurface,
+          ...(!autoSession && q && { resolution: q.resolution, frameRate: q.frameRate }),
+          startedAt: Date.now(),
+        }));
 
         // replaceTrack troca só a track, não os parâmetros RTP - se o
         // usuário escolheu outra qualidade no picker, aplica o novo
@@ -1860,10 +2002,13 @@ export function MediaSessionProvider({ children }) {
             newTrack.getSettings().height ?? autoSession.captureHeight,
             screenProducerRef.current.rtpSender
           );
+          if (stale(newTrack)) return stopNew();
           setScreenAutoRung(action.height);
         } else if (q) await applyScreenSenderParams(screenProducerRef.current.rtpSender, { ...q, ...sessionQ }, true);
+        if (stale(newTrack)) return stopNew();
 
-        if (screenAudioProducerRef.current) await stopScreenAudioRef.current();
+        await stopScreenAudioRef.current();
+        if (stale(newTrack)) return stopNew();
         if (hasAudio) await startScreenAudio(stream.getAudioTracks()[0]);
         if (audioError) setError(audioError);
       } catch (err) {
@@ -1872,9 +2017,13 @@ export function MediaSessionProvider({ children }) {
         // producer - para ela e devolve o ref pra track antiga (senão o
         // 'ended' da antiga passava a ser ignorado e a UI dessincronizava).
         if (!replaced && stream) {
-          activeScreenVideoTrackRef.current = prevTrack;
+          // Se o share parou no meio, o ref já não é a track nova: não ressuscita a antiga.
+          if (stream.getVideoTracks().includes(activeScreenVideoTrackRef.current)) {
+            activeScreenVideoTrackRef.current = prevTrack;
+          }
           stream.getTracks().forEach((t) => t.stop());
         }
+        if (!screenProducerRef.current || screenProducerRef.current.closed) return; // parou no meio: sem erro
         if (err.name !== 'NotAllowedError') {
           setError(err.message ?? 'Não foi possível trocar a fonte compartilhada.');
         }
@@ -2185,6 +2334,11 @@ export function MediaSessionProvider({ children }) {
         }
         screenProduceBaseRef.current = { ...base, encodings: [enc] };
         screenProducerRef.current = producer;
+        // Se o produce demorou, o servidor já desistiu de esperar e zerou a flag
+        // (REPRODUCE_GRACE_MS); reenvia, já que pro client o valor não mudou.
+        if (sentSharingGameRef.current) {
+          socket.emit('media:setSharingGame', { channelId: channelIdRef.current, sharingGame: true });
+        }
         await applyScreenSenderParams(
           producer.rtpSender,
           { contentType: auto?.contentType ?? (track.contentHint === 'detail' ? 'text' : 'game') },
@@ -2205,7 +2359,7 @@ export function MediaSessionProvider({ children }) {
     });
     screenReproducingRef.current = run;
     return run;
-  }, [closeProducer]);
+  }, [closeProducer, socket]);
 
   // Telemetria do compartilhamento de tela (Fase 0 FPS/qualidade) - SÓ leitura,
   // loga console.info('[screen-stats] send'|'recv', {...}) a cada 2s enquanto
@@ -2374,6 +2528,9 @@ export function MediaSessionProvider({ children }) {
       deafened,
       toggleDeafen,
       sharingScreen,
+      screenStarting,
+      sharingGame,
+      screenShareInfo,
       localScreenStream,
       shareScreen,
       stopScreenShare,
@@ -2422,6 +2579,9 @@ export function MediaSessionProvider({ children }) {
       deafened,
       toggleDeafen,
       sharingScreen,
+      screenStarting,
+      sharingGame,
+      screenShareInfo,
       localScreenStream,
       shareScreen,
       stopScreenShare,

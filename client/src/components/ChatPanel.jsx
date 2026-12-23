@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  formatMessageFullDate,
+  formatMessageTimestamp,
+  isSameDay,
+} from "../utils/messageTime.js";
+import DateSeparator from "./DateSeparator.jsx";
+import MessageActions, {
+  isWithinEditWindow,
+  markDeleted,
+} from "./MessageActions.jsx";
 import { ArrowDown } from "lucide-react";
 import { apiRequest } from "../api/http.js";
 import { getSocket } from "../api/socket.js";
@@ -53,6 +63,7 @@ export default function ChatPanel({
   channel = null,
   room = null,
   roles = [],
+  canManageMessages = false,
 }) {
   const { user } = useAuth();
   // Apelido deste servidor no lugar do username (autor e "digitando").
@@ -92,12 +103,6 @@ export default function ChatPanel({
     .filter((m) => canMemberViewChannel(m, channel, room, roles))
     .map((m) => ({ id: m.id, username: m.username, avatarPath: m.avatarPath }));
 
-  function formatMessageTime(value) {
-    return new Date(value).toLocaleTimeString("pt-BR", {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  }
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -135,9 +140,53 @@ export default function ChatPanel({
       markChannelRead(channelId).catch(() => {});
     }
 
+    // Edição/remoção (de qualquer cliente): sempre filtra por canal, pois
+    // vários ChatPanel ficam montados na mesma conexão.
+    function handleUpdated(message) {
+      if (message.channel_id !== channelId) return;
+      setMessages((prev) => prev.map((m) => (m.id === message.id ? message : m)));
+    }
+
+    function handleDeleted({ id, channel_id, deleted_by_moderator }) {
+      if (channel_id !== channelId) return;
+      setMessages((prev) => prev.map((m) => (m.id === id ? markDeleted(m, deleted_by_moderator) : m)));
+    }
+
     socket.on("chat:message", handleIncoming);
-    return () => socket.off("chat:message", handleIncoming);
+    socket.on("chat:messageUpdated", handleUpdated);
+    socket.on("chat:messageDeleted", handleDeleted);
+    return () => {
+      socket.off("chat:message", handleIncoming);
+      socket.off("chat:messageUpdated", handleUpdated);
+      socket.off("chat:messageDeleted", handleDeleted);
+    };
   }, [channelId]);
+
+  function emitWithAck(event, payload) {
+    return new Promise((resolve) => {
+      getSocket().emit(event, payload, (response) => {
+        resolve(response ?? { error: "Sem resposta do servidor." });
+      });
+    });
+  }
+
+  async function handleEdit(message, content) {
+    const res = await emitWithAck("chat:edit", { messageId: message.id, content });
+    if (res.ok && res.message) {
+      setMessages((prev) => prev.map((m) => (m.id === message.id ? res.message : m)));
+    }
+    return res;
+  }
+
+  async function handleDelete(message) {
+    const res = await emitWithAck("chat:delete", { messageId: message.id });
+    if (res.ok) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === message.id ? markDeleted(m, message.user_id !== user?.id) : m)),
+      );
+    }
+    return res;
+  }
 
   // Recebe "fulano está digitando" de outros membros deste canal. Ignora
   // eventos de outro canal (mesma conexão socket cobre todos os canais
@@ -231,8 +280,13 @@ export default function ChatPanel({
         >
           {loading && <p className="hint">Carregando mensagens...</p>}
           {error && <p className="error-text">{error}</p>}
-          {messages.map((message) => (
-            <div key={message.id} className="flex items-start gap-3">
+          {messages.map((message, index) => (
+            <Fragment key={message.id}>
+            {(index === 0 ||
+              !isSameDay(messages[index - 1].created_at, message.created_at)) && (
+              <DateSeparator date={message.created_at} />
+            )}
+            <div className="group relative flex items-start gap-3">
               <Avatar
                 avatarPath={message.avatarPath}
                 username={displayName(message.user_id, message.username)}
@@ -252,17 +306,36 @@ export default function ChatPanel({
                         : "text-slate-900 dark:text-white"
                     }`}
                   />
-                  <span className="text-xs text-slate-500 dark:text-slate-400">
-                    {formatMessageTime(message.created_at)}
+                  <span
+                    title={formatMessageFullDate(message.created_at)}
+                    className="text-xs text-slate-500 dark:text-slate-400"
+                  >
+                    {formatMessageTimestamp(message.created_at)}
                   </span>
                 </div>
-                <MessageContent
+                <MessageActions
                   content={message.content}
-                  attachments={message.attachments}
-                  mentionableUsernames={memberUsernames}
-                />
+                  hasAttachments={message.attachments?.length > 0}
+                  deleted={Boolean(message.deleted_at)}
+                  deletedByModerator={message.deleted_by_moderator}
+                  editedAt={message.edited_at}
+                  canEdit={
+                    message.user_id === user?.id &&
+                    isWithinEditWindow(message.created_at)
+                  }
+                  canDelete={message.user_id === user?.id || canManageMessages}
+                  onEdit={(content) => handleEdit(message, content)}
+                  onDelete={() => handleDelete(message)}
+                >
+                  <MessageContent
+                    content={message.content}
+                    attachments={message.attachments}
+                    mentionableUsernames={memberUsernames}
+                  />
+                </MessageActions>
               </div>
             </div>
+            </Fragment>
           ))}
           <div ref={bottomRef} />
         </div>

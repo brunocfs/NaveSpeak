@@ -31,6 +31,20 @@ contextBridge.exposeInMainWorld('naveSpeak', {
   // pra rebaixar o status pra "Ausente" depois de 15min sem uso do PC,
   // mesmo com o app em segundo plano.
   getSystemIdleTime: () => ipcRenderer.invoke('system:idle-time'),
+  // "Jogando agora" (PresenceContext.jsx): `setCatalog({ "jogo.exe": "Nome" })`
+  // liga a detecção (null desliga) e devolve o jogo atual; `onChanged` recebe
+  // { exe, name, title, sourceId, startedAt } ou null na troca de jogo.
+  activity: {
+    setCatalog: (catalog) => ipcRenderer.invoke('activity:set-catalog', catalog),
+    // Id da fonte que EU transmito (null sem share): se for a janela de um
+    // jogo, a detecção fica fixa nela.
+    setSharing: (sourceId) => ipcRenderer.send('activity:set-sharing', sourceId),
+    onChanged: (callback) => {
+      const listener = (_event, activity) => callback(activity);
+      ipcRenderer.on('activity:changed', listener);
+      return () => ipcRenderer.removeListener('activity:changed', listener);
+    },
+  },
   // Push-to-talk global (ver main.js) - o renderer (MediaSessionContext.jsx)
   // usa isso pra segurar/soltar a tecla mesmo com a janela sem foco, algo
   // que nenhum evento de teclado do próprio navegador entrega. `setWatchedKey`

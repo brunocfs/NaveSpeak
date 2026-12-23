@@ -6,6 +6,7 @@
 // é a autorização (isCallParticipant aqui, em vez de isRoomMember) e o fato
 // de existir um convite antes de poder entrar.
 import { randomUUID } from 'node:crypto';
+import { logError } from '../observability/errors.js';
 import { findUserByPublicId } from '../db/users.repo.js';
 import { isBlockedEitherDirection } from '../db/blocks.repo.js';
 import { userIdParamSchema, mediaChannelIdSchema } from '../validation/schemas.js';
@@ -95,12 +96,17 @@ async function endIfAlone(io, callId, reason) {
 const INVITE_TIMEOUT_MS = 60_000;
 function scheduleInviteExpiry(io, callId, userId) {
   const timer = setTimeout(async () => {
-    const entry = await getParticipant(callId, userId);
-    if (entry?.status !== 'invited') return;
-    await setStatus(callId, userId, 'missed');
-    io.to(`user:${userId}`).emit('call:ended', { callId });
-    await broadcastParticipants(io, callId);
-    await endIfAlone(io, callId, 'missed');
+    // Timer fora do wrapper de socket.on: rejeição aqui virava unhandledRejection e derrubava o processo.
+    try {
+      const entry = await getParticipant(callId, userId);
+      if (entry?.status !== 'invited') return;
+      await setStatus(callId, userId, 'missed');
+      io.to(`user:${userId}`).emit('call:ended', { callId });
+      await broadcastParticipants(io, callId);
+      await endIfAlone(io, callId, 'missed');
+    } catch (err) {
+      logError('invite_expiry_failed', err, { call_id: callId, user_id: userId }, 'Invite expiry failed');
+    }
   }, INVITE_TIMEOUT_MS);
   timer.unref?.();
 }

@@ -29,6 +29,11 @@ router.patch('/', validateBody(appSettingsUpdateSchema), async (req, res, next) 
     if (req.body.turboBenefits) {
       req.app.get('io')?.emit('turbo:catalogChanged', { catalog: settings.turboBenefits, at: new Date().toISOString() });
     }
+    // Catálogo de jogos é público (só .exe -> nome): todo client repassa pro
+    // Electron, que passa a detectar os jogos novos sem reiniciar.
+    if (req.body.gameCatalog) {
+      req.app.get('io')?.emit('games:catalogChanged', { catalog: settings.gameCatalog });
+    }
     return res.json({ settings });
   } catch (err) {
     return next(err);

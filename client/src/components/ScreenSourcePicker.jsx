@@ -118,7 +118,8 @@ export default function ScreenSourcePicker({
     onSelect(
       sourceId,
       withAudio,
-      autoMode ? { auto: true, contentType } : { auto: false, contentType, resolution, frameRate, bitrateKbps }
+      autoMode ? { auto: true, contentType } : { auto: false, contentType, resolution, frameRate, bitrateKbps },
+      list.find((s) => s.id === sourceId)?.name
     );
   }
 

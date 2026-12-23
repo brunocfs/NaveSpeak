@@ -413,7 +413,7 @@ export function registerMediasoupHandlers(io, socket) {
       // O reconnect reaplica o estado real logo depois (produce pausado +
       // media:setDeafened).
       const cosmetics = serverId ? await getVoiceCosmetics(user.internalId) : { speakingRing: false, joinSound: null };
-      await setVoiceMediaState(id, user.id, { micMuted: false, cameraOn: false, sharingScreen: false, deafened: false, speakingRing: cosmetics.speakingRing });
+      await setVoiceMediaState(id, user.id, { micMuted: false, cameraOn: false, sharingScreen: false, sharingGame: false, deafened: false, speakingRing: cosmetics.speakingRing });
       socket.data.voiceChannelId = id;
       socket.data.voiceServerId = serverId;
       // Garante que o socket receba media:newProducer e voice:update deste
@@ -781,9 +781,16 @@ export function registerMediasoupHandlers(io, socket) {
           (p) => p.kind === 'video' && p.appData?.source === 'screen'
         );
         if (stillSharing) return;
-        await setVoiceMediaState(channelId, user.id, { sharingScreen: false });
-        await broadcastVoicePresence(io, channelId, socket.data.voiceServerId);
-        clearScreenViewersOfTarget(io, channelId, user.id);
+        // Timer fora do wrapper de socket.on: rejeição aqui virava unhandledRejection e derrubava o processo.
+        try {
+          await setVoiceMediaState(channelId, user.id, { sharingScreen: false });
+          await broadcastVoicePresence(io, channelId, socket.data.voiceServerId);
+        } catch (err) {
+          logError('reproduce_timer_failed', err, { channel_id: channelId, user_id: user.id }, 'Reproduce timer failed');
+        } finally {
+          // Mesmo se o Redis falhar acima, viewers da tela antiga não podem ficar obsoletos.
+          clearScreenViewersOfTarget(io, channelId, user.id);
+        }
       }, REPRODUCE_GRACE_MS);
       return ack({ ok: true });
     }
@@ -812,6 +819,18 @@ export function registerMediasoupHandlers(io, socket) {
     if (!peer) return;
 
     await setVoiceMediaState(parsed.data, user.id, { deafened: Boolean(deafened) });
+    await broadcastVoicePresence(io, parsed.data, socket.data.voiceServerId);
+  });
+
+  // A tela compartilhada é um jogo? Fire-and-forget igual media:setDeafened;
+  // só vale com a tela ligada (setVoiceMediaState zera quando ela desliga).
+  socket.on('media:setSharingGame', async ({ channelId, sharingGame } = {}) => {
+    const parsed = mediaChannelIdSchema.safeParse(channelId);
+    if (!parsed.success || typeof sharingGame !== 'boolean') return;
+    if (!getPeer(parsed.data, socket.id)) return;
+    if (!(await getVoiceMediaState(parsed.data, user.id)).sharingScreen) return;
+
+    await setVoiceMediaState(parsed.data, user.id, { sharingGame });
     await broadcastVoicePresence(io, parsed.data, socket.data.voiceServerId);
   });
 

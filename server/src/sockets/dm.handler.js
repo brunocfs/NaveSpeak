@@ -3,9 +3,16 @@ import { TURBO_LIMITS, messageTooLong } from "../utils/turbo.js";
 import { areFriends } from "../db/friends.repo.js";
 import { shareCommonRoom } from "../db/rooms.repo.js";
 import { isBlockedEitherDirection } from "../db/blocks.repo.js";
-import { createPrivateMessage } from "../db/privateMessages.repo.js";
+import {
+  createPrivateMessage,
+  findPrivateMessageForModeration,
+  updatePrivateMessageContent,
+  softDeletePrivateMessage,
+  privateMessageHasAttachments,
+} from '../db/privateMessages.repo.js';
 import { redis } from "../config/redis.js";
-import { userIdParamSchema, messageContentSchema, attachmentsArraySchema } from "../validation/schemas.js";
+import { canModifyMessage } from '../utils/permissions.js';
+import { userIdParamSchema, messageIdSchema, messageContentSchema, attachmentsArraySchema } from "../validation/schemas.js";
 import { resolveAttachments } from "../utils/resolveAttachments.js";
 import { logSocketRateLimited } from "../observability/sockets.js";
 import { logError } from "../observability/errors.js";
@@ -145,6 +152,76 @@ export function registerDmHandlers(io, socket) {
     } catch (err) {
       logError("direct_message_send_failed", err, {}, "Direct message could not be sent");
       return ack({ error: "Não foi possível enviar a mensagem." });
+    }
+  });
+
+  // DM: só o autor edita/apaga. Revalida bloqueio a cada ação.
+  async function authorizeModify(action, rawId) {
+    const idResult = messageIdSchema.safeParse(rawId);
+    if (!idResult.success) return { error: 'ID de mensagem inválido.' };
+    const msg = await findPrivateMessageForModeration(idResult.data);
+    // Só o autor enxerga/age: mensagem alheia responde igual a inexistente.
+    if (!msg || msg.authorId !== user.id) return { error: msg ? 'Sem permissão.' : 'Mensagem não encontrada.' };
+    const peer = await findUserByPublicId(msg.recipientPublicId);
+    // Bloqueio impede editar, mas o autor sempre pode apagar a própria DM.
+    if (!peer || (action === 'edit' && (await isBlockedEitherDirection(user.internalId, peer.id)))) {
+      return { error: 'Não é possível alterar esta mensagem.' };
+    }
+    const check = canModifyMessage({ action, message: msg, user, moderation: false });
+    if (!check.ok) return { error: check.error };
+    return { msg };
+  }
+
+  socket.on('dm:edit', async (payload, callback) => {
+    const ack = typeof callback === 'function' ? callback : () => {};
+    if (await isRateLimited(socket)) {
+      logSocketRateLimited('direct_message');
+      return ack({ error: 'Você está enviando mensagens rápido demais. Aguarde um pouco.' });
+    }
+    const raw = typeof payload?.content === 'string' ? payload.content : '';
+    const rawEmpty = raw.trim() === '';
+    const contentResult = messageContentSchema.safeParse(raw);
+    if (!contentResult.success && !rawEmpty) {
+      return ack({ error: contentResult.error.issues[0]?.message ?? 'Mensagem inválida.' });
+    }
+    const content = rawEmpty ? '' : contentResult.data;
+    if (content.length > TURBO_LIMITS.messageMaxChars) {
+      const tooLong = messageTooLong(content, (await getTurboState(user.internalId))?.limits ?? TURBO_LIMITS);
+      if (tooLong) return ack(tooLong);
+    }
+    try {
+      const auth = await authorizeModify('edit', payload?.messageId);
+      if (auth.error) return ack({ error: auth.error });
+      if (!content && !(await privateMessageHasAttachments(auth.msg.id))) return ack({ error: 'Mensagem vazia.' });
+      const message = await updatePrivateMessageContent(auth.msg.id, content);
+      if (!message) return ack({ error: 'Mensagem já apagada.' });
+      io.to(`user:${user.id}`).to(`user:${auth.msg.recipientPublicId}`).emit('dm:messageUpdated', message);
+      return ack({ ok: true, message });
+    } catch (err) {
+      logError('direct_message_edit_failed', err, {}, 'Direct message could not be edited');
+      return ack({ error: 'Não foi possível editar a mensagem.' });
+    }
+  });
+
+  socket.on('dm:delete', async (payload, callback) => {
+    const ack = typeof callback === 'function' ? callback : () => {};
+    if (await isRateLimited(socket)) {
+      logSocketRateLimited('direct_message');
+      return ack({ error: 'Você está enviando mensagens rápido demais. Aguarde um pouco.' });
+    }
+    try {
+      const auth = await authorizeModify('delete', payload?.messageId);
+      if (auth.error) return ack({ error: auth.error });
+      if (!(await softDeletePrivateMessage(auth.msg.id, user.internalId))) return ack({ error: 'Mensagem já apagada.' });
+      io.to(`user:${user.id}`).to(`user:${auth.msg.recipientPublicId}`).emit('dm:messageDeleted', {
+        id: auth.msg.id,
+        sender_id: user.id,
+        recipient_id: auth.msg.recipientPublicId,
+      });
+      return ack({ ok: true });
+    } catch (err) {
+      logError('direct_message_delete_failed', err, {}, 'Direct message could not be deleted');
+      return ack({ error: 'Não foi possível apagar a mensagem.' });
     }
   });
 }

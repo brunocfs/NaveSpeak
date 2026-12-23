@@ -1,8 +1,8 @@
-version: 0.4.0
+version: 1.1.1
 files:
-  - url: NaveSpeak-Setup-0.4.0.exe
-    sha512: gCiZgB4ep3ZJp3JpbDGpcr6s5LyZeKWGORVIeTwSng1T8nFynZn3TRkF9tI/sf6wEqfSsthS7FN474JTi/yb1A==
-    size: 101079936
-path: NaveSpeak-Setup-0.4.0.exe
-sha512: gCiZgB4ep3ZJp3JpbDGpcr6s5LyZeKWGORVIeTwSng1T8nFynZn3TRkF9tI/sf6wEqfSsthS7FN474JTi/yb1A==
-releaseDate: '2026-09-18T22:07:03.238Z'
+  - url: NaveSpeak-Setup-1.1.1.exe
+    sha512: qA8k/v0jTfH32UpYlQsW71ZK/XYhMT4nCR5CEutUlnGSwY7ijiNgkUX9FxgPn0fDxd5IAkDhPjscm6OyMISeBQ==
+    size: 101084942
+path: NaveSpeak-Setup-1.1.1.exe
+sha512: qA8k/v0jTfH32UpYlQsW71ZK/XYhMT4nCR5CEutUlnGSwY7ijiNgkUX9FxgPn0fDxd5IAkDhPjscm6OyMISeBQ==
+releaseDate: '2026-12-23T02:15:13.289Z'

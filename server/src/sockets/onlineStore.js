@@ -74,7 +74,7 @@ export async function setPreference(userId, preference) {
   if (!VALID_PREFERENCES.has(preference)) return;
   try {
     const current = await getStatusEntry(userId);
-    const entry = { preference, idle: current?.idle ?? false };
+    const entry = { ...current, preference, idle: current?.idle ?? false };
     await redis.hset(STATUS_KEY, userId, JSON.stringify(entry));
   } catch {
     // Fail-open: sem Redis, o status escolhido só fica valendo no banco.
@@ -92,6 +92,27 @@ export async function setIdle(userId, idle) {
   } catch {
     // Fail-open.
   }
+}
+
+// Jogo atual ({ name, startedAt } ou null), vindo do Electron via
+// 'presence:activity'. Mora na mesma entrada, então o hdel do markOffline já
+// limpa a atividade quando o último socket cai.
+export async function setActivity(userId, activity) {
+  try {
+    // Sem early-return se a entrada não existe: o client pode emitir antes
+    // do setPreference da conexão terminar, e o setPreference preserva o campo.
+    const current = await getStatusEntry(userId);
+    await redis.hset(STATUS_KEY, userId, JSON.stringify({ ...current, activity: activity ?? null }));
+  } catch {
+    // Fail-open.
+  }
+}
+
+// Atividade que os OUTROS podem ver: invisível nunca mostra o jogo.
+export async function getPublicActivity(userId) {
+  const entry = await getStatusEntry(userId);
+  if (!entry?.activity || entry.preference === 'invisible') return null;
+  return entry.activity;
 }
 
 // Preferência escolhida nesta sessão (null = conexão ainda sem entrada no Redis).

@@ -16,7 +16,7 @@ const {
 } = require("electron");
 const { autoUpdater } = require("electron-updater");
 const { registerScreenAudioIpc } = require("./screenAudio");
-const { listScreens, listMinimizedWindows, restoreIfMinimized } = require("./winSources");
+const { listScreens, listMinimizedWindows, restoreIfMinimized, findGameWindow } = require("./winSources");
 
 // Instância única: sem isso, abrir o NaveSpeak de novo com o app já rodando
 // (atalho, duplo-clique) sobe uma SEGUNDA janela/processo do zero, cada uma
@@ -474,6 +474,12 @@ app.commandLine.appendSwitch(
   "unsafely-treat-insecure-origin-as-secure",
   SERVER_ORIGIN,
 );
+// Mantém o AGC digital do WebRTC, mas impede que ele mexa no volume do
+// microfone nas configurações do Windows.
+app.commandLine.appendSwitch(
+  "disable-features",
+  "WebRtcAllowInputVolumeAdjustment",
+);
 
 function baseWebPreferences() {
   return {
@@ -699,9 +705,56 @@ app.whenReady().then(() => {
   // <ScreenSourcePicker> ANTES de chamar getDisplayMedia - o handler abaixo
   // não recebe esse id diretamente (getDisplayMedia não deixa passar
   // parâmetro nenhum), só sabe resolver a promise pendente quando ela chega.
-  let pendingScreenSourceId = null;
+  // Valida e guarda o par `{ id, name }` já aqui: uma nova listagem ou troca
+  // de jogo antes da captura não invalida a escolha. Só vale id que o main
+  // listou ou detectou como jogo, nunca um arbitrário do renderer.
+  let pendingScreenSource = null;
   ipcMain.handle("screen:set-pending-source", (event, id) => {
-    pendingScreenSourceId = id;
+    const name = sourceNames.get(id) ?? gameSources.get(id)?.title;
+    pendingScreenSource = name ? { id, name } : null;
+  });
+
+  // "Jogando agora" (ver PresenceContext.jsx): a cada 15s procura uma janela
+  // cujo .exe esteja no catálogo que o renderer mandou (null = desligado,
+  // pelo toggle de privacidade). Só avisa o renderer na troca de jogo.
+  // `gameSources` (sourceId -> { title, seenAt }) lembra as janelas detectadas
+  // no último minuto: "screen:set-pending-source" acima as aceita, pro share
+  // rápido não listar as fontes antes nem falhar se o jogo trocar no clique.
+  const GAME_POLL_MS = 15_000;
+  const GAME_SOURCE_TTL_MS = 60_000;
+  const gameSources = new Map();
+  let gameCatalog = null;
+  let gameActivity = null;
+  // Fonte que o usuário transmite (null sem share). Se for a janela de um jogo,
+  // a detecção fica fixa nela; senão segue a ordem do foco.
+  let sharedSourceId = null;
+  function pollGame() {
+    let found = null;
+    try {
+      found = gameCatalog ? findGameWindow(gameCatalog, sharedSourceId) : null;
+    } catch (err) {
+      console.error("[activity] falha ao procurar jogo:", err);
+    }
+    const now = Date.now();
+    if (found) gameSources.set(found.sourceId, { title: found.title, seenAt: now });
+    for (const [id, { seenAt }] of gameSources) {
+      if (now - seenAt > GAME_SOURCE_TTL_MS) gameSources.delete(id);
+    }
+    if (found?.exe === gameActivity?.exe && found?.sourceId === gameActivity?.sourceId) return;
+    gameActivity = found
+      ? { ...found, startedAt: found.exe === gameActivity?.exe ? gameActivity.startedAt : Date.now() }
+      : null;
+    mainWindow?.webContents.send("activity:changed", gameActivity);
+  }
+  setInterval(pollGame, GAME_POLL_MS);
+  ipcMain.handle("activity:set-catalog", (event, catalog) => {
+    gameCatalog = catalog && typeof catalog === "object" ? catalog : null;
+    pollGame();
+    return gameActivity;
+  });
+  ipcMain.on("activity:set-sharing", (event, sourceId) => {
+    sharedSourceId = typeof sourceId === "string" ? sourceId : null;
+    pollGame();
   });
 
   // Áudio por janela / tela-sem-NaveSpeak no Windows (ver screenAudio.js).
@@ -733,11 +786,10 @@ app.whenReady().then(() => {
       // desktopCapturer.getSources de novo - listar tudo custava 70-500 ms a
       // mais em cada início/troca de compartilhamento, e nem acharia os
       // monitores/janelas minimizadas que só winSources.js enxerga.
-      const id = pendingScreenSourceId;
-      pendingScreenSourceId = null;
-      if (!id || !sourceNames.has(id)) return callback({});
-      restoreIfMinimized(id);
-      const video = { id, name: sourceNames.get(id) };
+      const video = pendingScreenSource;
+      pendingScreenSource = null;
+      if (!video) return callback({});
+      restoreIfMinimized(video.id);
       callback({
         video,
         audio: request.audioRequested ? "loopbackWithMute" : undefined,

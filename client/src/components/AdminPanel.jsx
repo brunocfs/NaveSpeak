@@ -8,11 +8,13 @@ import Avatar from "./Avatar.jsx";
 import AdminOverviewPanel from "./AdminOverviewPanel.jsx";
 import AdminUsersPanel from "./AdminUsersPanel.jsx";
 import AdminTurboPanel from "./AdminTurboPanel.jsx";
+import AdminGamesPanel from "./AdminGamesPanel.jsx";
 
 const TABS = [
   { id: "overview", label: "Visão geral", Panel: AdminOverviewPanel },
   { id: "users", label: "Usuários", Panel: AdminUsersPanel },
   { id: "turbo", label: "TURBO", Panel: AdminTurboPanel },
+  { id: "games", label: "Jogos", Panel: AdminGamesPanel },
   { id: "admins", label: "Administradores", Panel: AdminsPanel },
   { id: "broadcasts", label: "Comunicados", Panel: BroadcastsPanel },
   {

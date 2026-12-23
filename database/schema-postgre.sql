@@ -244,6 +244,9 @@ CREATE TABLE IF NOT EXISTS messages (
   user_id BIGINT NOT NULL,
   content TEXT NOT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  edited_at TIMESTAMP NULL,
+  deleted_at TIMESTAMP NULL, -- soft delete: texto/anexos ficam (auditoria), a API esconde
+  deleted_by BIGINT NULL, -- id interno de quem apagou (autor ou moderador)
   CONSTRAINT fk_messages_channel FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE,
   CONSTRAINT fk_messages_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -315,6 +318,9 @@ CREATE TABLE IF NOT EXISTS private_messages (
   recipient_id BIGINT NOT NULL,
   content TEXT NOT NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  edited_at TIMESTAMP NULL,
+  deleted_at TIMESTAMP NULL,
+  deleted_by BIGINT NULL,
   CONSTRAINT fk_private_messages_sender FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_private_messages_recipient FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT ck_private_messages_not_self CHECK (sender_id <> recipient_id)
@@ -669,6 +675,10 @@ SET turbo_benefits = (
   FROM jsonb_each(turbo_benefits)
 )
 WHERE EXISTS (SELECT 1 FROM jsonb_each(turbo_benefits) WHERE jsonb_typeof(value) = 'boolean');
+
+-- Catálogo de jogos da atividade "Jogando agora" ({ "valorant.exe": "VALORANT" }),
+-- editado no painel admin. NULL = catálogo padrão de server/src/utils/gameCatalog.js.
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS game_catalog JSONB NULL;
 
 -- Preferência de fantasma na voz (benefício ghostVoice; só vale com status
 -- invisível, ver contrato TURBO). Opt-in.
