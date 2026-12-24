@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { Download, Monitor, Terminal } from "lucide-react";
+import { Download, Monitor, Smartphone, Terminal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isElectron } from "../api/media.js";
 import { API_URL } from "../api/config.js";
@@ -11,6 +11,7 @@ import NavespeakLogoV1 from "../components/NavespeakLogoV1.jsx";
 // server/src/index.js /download), isso aqui é só atalho visual.
 function detectOS() {
   const ua = navigator.userAgent;
+  if (/Android/i.test(ua)) return "android";
   if (/Linux/i.test(ua) && !/Android/i.test(ua)) return "linux";
   if (/Windows/i.test(ua)) return "win";
   return null;
@@ -27,6 +28,7 @@ export default function DownloadPage() {
     document.documentElement.classList.contains("dark"),
   );
   const [recommended, setRecommended] = useState(null);
+  const [androidVersion, setAndroidVersion] = useState(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -34,6 +36,15 @@ export default function DownloadPage() {
 
   useEffect(() => {
     setRecommended(detectOS());
+  }, []);
+
+  useEffect(() => {
+    fetch(`${API_URL}/updates/android.json`, { cache: "no-store" })
+      .then((res) => res.json())
+      .then(({ name }) => {
+        if (/^\d+\.\d+\.\d+$/.test(name)) setAndroidVersion(name);
+      })
+      .catch(() => {}); // ainda não publicado: o servidor devolve o index.html
   }, []);
 
   const options = [
@@ -49,6 +60,17 @@ export default function DownloadPage() {
       title: "Linux",
       detail: "AppImage",
     },
+    ...(androidVersion
+      ? [
+          {
+            os: "android",
+            icon: Smartphone,
+            title: "Android",
+            detail: ".apk",
+            href: `${API_URL}/updates/NaveSpeak-${androidVersion}.apk`,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -138,10 +160,10 @@ export default function DownloadPage() {
                 </div>
 
                 <div className="space-y-3">
-                  {options.map(({ os, icon: Icon, title, detail }) => (
+                  {options.map(({ os, icon: Icon, title, detail, href }) => (
                     <a
                       key={os}
-                      href={`${API_URL}/download?os=${os}`}
+                      href={href ?? `${API_URL}/download?os=${os}`}
                       className="group flex items-center gap-4 rounded-xl border border-slate-300 bg-white px-4 py-3.5 transition hover:border-blue-500 hover:bg-blue-50/50 dark:border-slate-700 dark:bg-slate-800 dark:hover:border-blue-400 dark:hover:bg-blue-950/20"
                     >
                       <span className="flex size-11 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-700 transition group-hover:bg-blue-100 group-hover:text-blue-700 dark:bg-slate-700 dark:text-slate-200 dark:group-hover:bg-blue-500/20 dark:group-hover:text-blue-300">
